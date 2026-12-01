@@ -727,7 +727,9 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
-    test_ipv6_sync();
+    if !crate::remote_endpoint::is_internal_host(&Config::get_rendezvous_server()) {
+        test_ipv6_sync();
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
         static IS_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -746,6 +748,7 @@ pub fn test_nat_type() {
         }
 
         let mut i = 0;
+        let mut stale_lan_retries = 0u8;
         loop {
             match test_nat_type_() {
                 Ok(true) => break,
@@ -754,8 +757,15 @@ pub fn test_nat_type() {
                 }
                 _ => {}
             }
-            if Config::get_nat_type() != 0 {
+            let current_nat = Config::get_nat_type();
+            let retry_stale_lan_symmetric = current_nat == NatType::SYMMETRIC as i32
+                && crate::remote_endpoint::is_internal_host(&Config::get_rendezvous_server())
+                && stale_lan_retries < 3;
+            if current_nat != 0 && !retry_stale_lan_symmetric {
                 break;
+            }
+            if retry_stale_lan_symmetric {
+                stale_lan_retries += 1;
             }
             i = i * 2 + 1;
             if i > 300 {
@@ -2767,9 +2777,67 @@ async fn post_request_(
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-pub async fn post_request_sync(url: String, body: String, header: &str) -> ResultType<String> {
-    post_request(url, body, header).await
+type HttpBridgeClientKey = (u8, bool, Option<(String, String, String)>);
+
+lazy_static::lazy_static! {
+    static ref HTTP_BRIDGE_RT: Option<tokio::runtime::Runtime> =
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("http-bridge-io")
+            .enable_all()
+            .build()
+            .map_err(|err| log::error!("Failed to build HTTP bridge runtime: {}", err))
+            .ok();
+    static ref HTTP_BRIDGE_CLIENTS: Mutex<HashMap<HttpBridgeClientKey, reqwest::Client>> =
+        Mutex::new(HashMap::new());
+}
+
+fn http_bridge_client_key(
+    tls_type: TlsType,
+    danger_accept_invalid_cert: bool,
+) -> HttpBridgeClientKey {
+    let tls_id = match tls_type {
+        TlsType::Plain => 0,
+        TlsType::NativeTls => 1,
+        TlsType::Rustls => 2,
+    };
+    let proxy = Config::get_socks().map(|s| (s.proxy, s.username, s.password));
+    (tls_id, danger_accept_invalid_cert, proxy)
+}
+
+fn get_http_bridge_client(
+    tls_type: TlsType,
+    danger_accept_invalid_cert: bool,
+    use_pool: bool,
+) -> reqwest::Client {
+    if !use_pool {
+        return create_http_client_async(tls_type, danger_accept_invalid_cert);
+    }
+    let key = http_bridge_client_key(tls_type, danger_accept_invalid_cert);
+    {
+        let clients = HTTP_BRIDGE_CLIENTS.lock().unwrap();
+        if let Some(client) = clients.get(&key) {
+            return client.clone();
+        }
+    }
+    let client = create_http_client_async(tls_type, danger_accept_invalid_cert);
+    let mut clients = HTTP_BRIDGE_CLIENTS.lock().unwrap();
+    if clients.len() >= 16 {
+        clients.clear();
+    }
+    clients.entry(key).or_insert_with(|| client.clone()).clone()
+}
+
+pub fn post_request_sync(url: String, body: String, header: &str) -> ResultType<String> {
+    if let Some(rt) = HTTP_BRIDGE_RT.as_ref() {
+        rt.block_on(post_request(url, body, header))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| anyhow!("Failed to create fallback HTTP runtime: {}", e))?
+            .block_on(post_request(url, body, header))
+    }
 }
 
 #[async_recursion]
@@ -2782,10 +2850,12 @@ async fn get_http_response_async(
     tls_type: Option<TlsType>,
     danger_accept_invalid_cert: Option<bool>,
     original_danger_accept_invalid_cert: Option<bool>,
+    use_pool: bool,
 ) -> ResultType<reqwest::Response> {
-    let http_client = create_http_client_async(
+    let http_client = get_http_bridge_client(
         tls_type.unwrap_or(TlsType::Rustls),
         danger_accept_invalid_cert.unwrap_or(false),
+        use_pool,
     );
     let normalized_method = method.to_ascii_lowercase();
     let mut http_client = match normalized_method.as_str() {
@@ -2852,6 +2922,7 @@ async fn get_http_response_async(
                             tls_type,
                             Some(true),
                             original_danger_accept_invalid_cert,
+                            use_pool,
                         )
                         .await
                     } else {
@@ -2865,6 +2936,7 @@ async fn get_http_response_async(
                             Some(TlsType::NativeTls),
                             original_danger_accept_invalid_cert,
                             original_danger_accept_invalid_cert,
+                            use_pool,
                         )
                         .await
                     }
@@ -2883,6 +2955,7 @@ async fn http_request_http(
     method: &str,
     body: Option<String>,
     header: &str,
+    use_pool: bool,
 ) -> ResultType<(u16, String)> {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
@@ -2897,6 +2970,7 @@ async fn http_request_http(
         tls_type,
         danger_accept_invalid_cert,
         danger_accept_invalid_cert,
+        use_pool,
     )
     .await?;
     // Serialize response headers
@@ -2920,19 +2994,18 @@ async fn http_request_http(
     Ok((status_code, json_str))
 }
 
-/// HTTP request with raw TCP proxy support.
-#[tokio::main(flavor = "current_thread")]
-pub async fn http_request_sync(
+async fn http_request_sync_inner(
     url: String,
     method: String,
     body: Option<String>,
     header: String,
+    use_pool: bool,
 ) -> ResultType<String> {
     let url = crate::api_endpoint::resolve_url(url).await;
     let result = with_tcp_proxy_fallback(
         &url,
         &method,
-        http_request_http(&url, &method, body.clone(), &header),
+        http_request_http(&url, &method, body.clone(), &header, use_pool),
         http_request_via_tcp_proxy(&url, &method, body.as_deref(), &header),
     )
     .await;
@@ -2940,6 +3013,24 @@ pub async fn http_request_sync(
         crate::api_endpoint::invalidate(&url);
     }
     result.map(|response| crate::api_endpoint::annotate_response(response, &url))
+}
+
+/// HTTP request with raw TCP proxy support.
+pub fn http_request_sync(
+    url: String,
+    method: String,
+    body: Option<String>,
+    header: String,
+) -> ResultType<String> {
+    if let Some(rt) = HTTP_BRIDGE_RT.as_ref() {
+        rt.block_on(http_request_sync_inner(url, method, body, header, true))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| anyhow!("Failed to create fallback HTTP runtime: {}", e))?
+            .block_on(http_request_sync_inner(url, method, body, header, false))
+    }
 }
 
 /// General HTTP request via TCP proxy. Header is a JSON string (used by http_request_sync).
@@ -4631,5 +4722,18 @@ mod tests {
             networks[0]["ips"],
             json!(["192.168.1.20", "10.0.0.5", "172.16.1.10", "1.1.1.1"])
         );
+    }
+
+    #[test]
+    fn test_http_bridge_client_key_distinguishes_tls_and_cert_policy() {
+        let k_plain = http_bridge_client_key(TlsType::Plain, false);
+        let k_rustls_strict = http_bridge_client_key(TlsType::Rustls, false);
+        let k_rustls_insecure = http_bridge_client_key(TlsType::Rustls, true);
+        let k_native = http_bridge_client_key(TlsType::NativeTls, false);
+
+        assert_ne!(k_plain, k_rustls_strict);
+        assert_ne!(k_rustls_strict, k_rustls_insecure);
+        assert_ne!(k_rustls_strict, k_native);
+        assert_eq!(k_rustls_strict, http_bridge_client_key(TlsType::Rustls, false));
     }
 }
