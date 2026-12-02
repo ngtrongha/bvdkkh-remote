@@ -21,6 +21,13 @@ use tokio::time::sleep;
 static IS_WS_CONNECTED: AtomicBool = AtomicBool::new(false);
 lazy_static::lazy_static! {
 	static ref RUNNING_JOB_IDS: Mutex<HashSet<i32>> = Mutex::new(HashSet::new());
+	static ref HTTP_CLIENT: reqwest::Client = reqwest::Client::builder()
+		.pool_idle_timeout(Duration::from_secs(20))
+		.pool_max_idle_per_host(2)
+		.tcp_keepalive(Some(Duration::from_secs(15)))
+		.timeout(Duration::from_secs(30))
+		.build()
+		.unwrap_or_else(|_| reqwest::Client::new());
 }
 
 struct JobIdGuard(i32);
@@ -411,7 +418,7 @@ async fn send_heartbeat() -> hbb_common::ResultType<()> {
 		ip_address,
 	};
 
-	let client = reqwest::Client::new();
+	let client = &*HTTP_CLIENT;
 	let mut req = client.post(&url).json(&form);
 
 	if let Ok(token) = std::env::var("DEPLOYMENT_AGENT_TOKEN") {
@@ -437,7 +444,7 @@ async fn send_heartbeat() -> hbb_common::ResultType<()> {
 async fn post_wol_result(server_url: String, id: i64, sent: usize, error: String) {
 	let url = format!("{}/api/agent/deployment/wol/result", server_url);
 	let form = WolResultForm { id, sent, error };
-	let client = reqwest::Client::new();
+	let client = &*HTTP_CLIENT;
 	let mut req = client.post(&url).json(&form);
 	if let Ok(token) = std::env::var("DEPLOYMENT_AGENT_TOKEN") {
 		req = req.header("X-Agent-Token", token);
@@ -461,7 +468,7 @@ async fn poll_jobs() -> hbb_common::ResultType<()> {
 		server_url, device_id, uuid
 	);
 
-	let client = reqwest::Client::new();
+	let client = &*HTTP_CLIENT;
 	let mut req = client.get(&url);
 
 	if let Ok(token) = std::env::var("DEPLOYMENT_AGENT_TOKEN") {
@@ -510,7 +517,7 @@ async fn update_status(
 		need_reboot,
 	};
 
-	let client = reqwest::Client::new();
+	let client = &*HTTP_CLIENT;
 	let mut req = client.post(&url).json(&form);
 
 	if let Ok(token) = std::env::var("DEPLOYMENT_AGENT_TOKEN") {
@@ -537,7 +544,7 @@ async fn send_log(
 		content: content.to_string(),
 	};
 
-	let client = reqwest::Client::new();
+	let client = &*HTTP_CLIENT;
 	let mut req = client.post(&url).json(&form);
 
 	if let Ok(token) = std::env::var("DEPLOYMENT_AGENT_TOKEN") {
