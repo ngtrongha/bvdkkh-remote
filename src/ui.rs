@@ -187,7 +187,15 @@ pub fn start(args: &mut [String]) {
         } else {
             inline::get_remote()
         };
-        frame.load_html(html.as_bytes(), Some(page));
+        let bytes = html.as_bytes();
+        if bytes.starts_with(b"\xEF\xBB\xBF") {
+            frame.load_html(bytes, Some(page));
+        } else {
+            let mut utf8_html = Vec::with_capacity(3 + bytes.len());
+            utf8_html.extend_from_slice(b"\xEF\xBB\xBF");
+            utf8_html.extend_from_slice(bytes);
+            frame.load_html(&utf8_html, Some(page));
+        }
     }
     #[cfg(not(feature = "inline"))]
     frame.load_file(&format!(
