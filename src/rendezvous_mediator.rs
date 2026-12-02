@@ -308,8 +308,13 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        const WS_RETRY_BACKOFF_MIN_MS: u64 = 1_000;
+        const WS_RETRY_BACKOFF_MAX_MS: u64 = 8_000;
+        let mut ws_retry_backoff_ms: u64 = WS_RETRY_BACKOFF_MIN_MS;
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
+            let had_error = Arc::new(AtomicBool::new(false));
+            let current_ws_backoff = ws_retry_backoff_ms;
             let conn_start_time = Instant::now();
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
             if !config::option2bool("stop-service", &Config::get_option("stop-service"))
@@ -322,8 +327,10 @@ impl RendezvousMediator {
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();
+                    let had_error = had_error.clone();
                     futs.push(tokio::spawn(async move {
                         if let Err(err) = Self::start(server, host).await {
+                            had_error.store(true, Ordering::SeqCst);
                             let err = format!("rendezvous mediator error: {err}");
                             // When user reboot, there might be below error, waiting too long
                             // (CONNECT_TIMEOUT 18s) will make user think there is bug
@@ -331,6 +338,12 @@ impl RendezvousMediator {
                                 // No such host is known. (os error 11001)
                                 // An existing connection was forcibly closed by the remote host. (os error 10054): also happens for UDP
                                 *timeout.write().unwrap() = 3000;
+                            } else if use_ws()
+                                || err.contains("WebSocket")
+                                || err.contains("reset")
+                                || err.contains("timeout")
+                            {
+                                *timeout.write().unwrap() = current_ws_backoff;
                             }
                             log::error!("{err}");
                         }
@@ -345,11 +358,20 @@ impl RendezvousMediator {
             Config::reset_online();
             let timeout = *timeout.read().unwrap();
             if !MANUAL_RESTARTED.load(Ordering::SeqCst) {
+                if conn_start_time.elapsed().as_secs() >= 30 {
+                    ws_retry_backoff_ms = WS_RETRY_BACKOFF_MIN_MS;
+                } else if had_error.load(Ordering::SeqCst) {
+                    ws_retry_backoff_ms =
+                        ws_retry_backoff_ms.saturating_mul(2).min(WS_RETRY_BACKOFF_MAX_MS);
+                    crate::remote_endpoint::invalidate_route();
+                    let _ = crate::remote_endpoint::select_server().await;
+                }
                 let elapsed = conn_start_time.elapsed().as_millis() as u64;
                 if elapsed < timeout {
-                    sleep(((timeout - elapsed) / 1000) as _).await;
+                    sleep(((timeout - elapsed) as f64 / 1000.0) as f32).await;
                 }
             } else {
+                ws_retry_backoff_ms = WS_RETRY_BACKOFF_MIN_MS;
                 // https://github.com/rustdesk/rustdesk/issues/12233
                 sleep(0.033).await;
             }
@@ -603,9 +625,11 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        const WS_PING_INTERVAL_MS: u128 = 25_000;
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
+        let mut last_ws_ping = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
@@ -619,6 +643,7 @@ impl RendezvousMediator {
             select! {
                 res = conn.next() => {
                     last_recv_msg = Instant::now();
+                    last_ws_ping = Instant::now();
                     let bytes = res.ok_or_else(|| anyhow::anyhow!("Rendezvous connection is reset by the peer"))??;
                     if bytes.is_empty() {
                         // After fixing frequent register_pk, for websocket, nginx need to set proxy_read_timeout to more than 60 seconds, eg: 120s
@@ -636,6 +661,12 @@ impl RendezvousMediator {
                     // https://www.emqx.com/en/blog/mqtt-keep-alive
                     if last_recv_msg.elapsed().as_millis() as u64 > rz.keep_alive as u64 * 3 / 2 {
                         bail!("Rendezvous connection is timeout");
+                    }
+                    if conn.is_websocket()
+                        && last_ws_ping.elapsed().as_millis() >= WS_PING_INTERVAL_MS
+                    {
+                        conn.send_ws_ping().await?;
+                        last_ws_ping = Instant::now();
                     }
                     if (!Config::get_key_confirmed() ||
                         !Config::get_host_key_confirmed(&rz.host_prefix)) &&

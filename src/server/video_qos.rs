@@ -262,6 +262,7 @@ impl UserDelay {
 struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
+    transport_fps_cap: Option<u32>, // runtime soft cap (e.g. WSS relay), never persisted
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
     record: bool,
@@ -275,6 +276,11 @@ impl UserData {
         if let Some(auto_adjust_fps) = self.auto_adjust_fps {
             if fps == 0 || auto_adjust_fps < fps {
                 fps = auto_adjust_fps;
+            }
+        }
+        if let Some(transport_cap) = self.transport_fps_cap {
+            if transport_cap > 0 && transport_cap < fps {
+                fps = transport_cap;
             }
         }
         fps.clamp(MIN_FPS, MAX_FPS)
@@ -429,6 +435,13 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.auto_adjust_fps = Some(fps);
+        }
+    }
+
+    pub fn user_transport_fps_cap(&mut self, id: i32, fps: Option<u32>) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.transport_fps_cap = fps.map(|f| f.clamp(MIN_FPS, MAX_FPS));
+            self.adjust_fps();
         }
     }
 
@@ -967,6 +980,18 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn transport_fps_cap_limits_and_restores_without_mutating_custom_fps() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_custom_fps(1, 120);
+        qos.user_transport_fps_cap(1, Some(30));
+        assert_eq!(qos.users.get(&1).unwrap().fps_cap(), 30);
+        assert_eq!(qos.users.get(&1).unwrap().custom_fps, Some(120));
+        qos.user_transport_fps_cap(1, None);
+        assert_eq!(qos.users.get(&1).unwrap().fps_cap(), 120);
     }
 
     mod adaptation;

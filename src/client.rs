@@ -496,6 +496,8 @@ impl Client {
         // over TCP/direct punch first and then upgrade to direct LAN WebRTC/UDP inside io_loop.
         let is_hospital_lan =
             !use_ws() && crate::remote_endpoint::is_internal_host(&rendezvous_server);
+        let is_hospital_public_ws =
+            crate::remote_endpoint::is_public_hospital_ws(&rendezvous_server);
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -535,7 +537,7 @@ impl Client {
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         let webrtc_offerer =
-            if !is_hospital_lan && Self::should_create_webrtc_offerer(&interface) {
+            if !is_hospital_lan && !is_hospital_public_ws && Self::should_create_webrtc_offerer(&interface) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.

@@ -2,9 +2,12 @@
 // Project: BVĐKKH - Remote
 // Author: Nguyễn Trọng Hà
 
-use hbb_common::futures::{
-    future::{BoxFuture, Shared},
-    FutureExt,
+use hbb_common::{
+    futures::{
+        future::{BoxFuture, Shared},
+        FutureExt,
+    },
+    tokio,
 };
 use std::{
     sync::{
@@ -18,7 +21,7 @@ pub const INTERNAL: &str = "http://connect.bvkhanhhoa.cloud:21114";
 const LEGACY_INTERNAL: &str = "http://172.16.3.28:21114";
 pub const PUBLIC: &str = "https://danhba.bvkhanhhoa.cloud";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 static USE_PUBLIC: AtomicBool = AtomicBool::new(false);
 type Probe = Shared<BoxFuture<'static, bool>>;
@@ -104,19 +107,31 @@ pub async fn resolve_url(url: String) -> String {
     let Some(suffix) = hospital_suffix(&url) else {
         return url;
     };
-    let probe = {
+    let (probe, background_public) = {
         let mut cached = PROBE.lock().unwrap();
-        if cached
+        let stale = cached
             .as_ref()
-            .map_or(true, |(at, _)| at.elapsed() >= REFRESH_INTERVAL)
-        {
-            *cached = Some((Instant::now(), internal_available().boxed().shared()));
-        }
-        match cached.as_ref() {
-            Some((_, probe)) => probe.clone(),
-            None => return url,
+            .map_or(true, |(at, _)| at.elapsed() >= REFRESH_INTERVAL);
+        if stale {
+            let had_cached = cached.is_some();
+            let probe = internal_available().boxed().shared();
+            *cached = Some((Instant::now(), probe.clone()));
+            let bg = had_cached && USE_PUBLIC.load(Ordering::Relaxed);
+            (probe, bg)
+        } else {
+            match cached.as_ref() {
+                Some((_, probe)) => (probe.clone(), false),
+                None => return url,
+            }
         }
     };
+    if background_public {
+        tokio::spawn(async move {
+            let internal = probe.await;
+            USE_PUBLIC.store(!internal, Ordering::Relaxed);
+        });
+        return format!("{PUBLIC}{suffix}");
+    }
     let internal = probe.await;
     USE_PUBLIC.store(!internal, Ordering::Relaxed);
     format!("{}{suffix}", if internal { INTERNAL } else { PUBLIC })
@@ -162,5 +177,16 @@ mod tests {
         );
         assert_eq!(hospital_suffix("http://172.16.3.28:211140/api"), None);
         assert_eq!(hospital_suffix("https://custom.example/api"), None);
+    }
+
+    #[test]
+    fn invalidate_clears_cached_probe_and_uses_fast_timeout() {
+        assert_eq!(PROBE_TIMEOUT, Duration::from_millis(1000));
+        let dummy = async { false }.boxed().shared();
+        *PROBE.lock().unwrap() = Some((Instant::now(), dummy));
+        invalidate("https://custom.example/api");
+        assert!(PROBE.lock().unwrap().is_some());
+        invalidate(&format!("{INTERNAL}/api/heartbeat"));
+        assert!(PROBE.lock().unwrap().is_none());
     }
 }

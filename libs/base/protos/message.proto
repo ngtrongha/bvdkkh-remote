@@ -1038,6 +1038,7 @@ message Message {
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
     LanWebrtc lan_webrtc = 35;
+    WanWebrtc wan_webrtc = 36;
   }
 }
 
@@ -1046,5 +1047,16 @@ message LanWebrtc {
     string answer = 1;
     bool commit = 2;
     bool accepted = 3;
+  }
+}
+
+message WanWebrtc {
+  oneof union {
+    string offer = 1;
+    string answer = 2;
+    string ice_candidate = 3;
+    bool commit = 4;
+    bool accepted = 5;
+    bool abort = 6;
   }
 }
