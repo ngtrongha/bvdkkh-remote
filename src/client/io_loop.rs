@@ -29,6 +29,10 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+const WS_RELAY_PING_INTERVAL: Duration = Duration::from_secs(25);
+const WAN_WEBRTC_UPGRADE_TIMEOUT: Duration = Duration::from_secs(6);
+const WAN_WEBRTC_COMMIT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_WAN_PENDING_ICE: usize = 64;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -110,6 +114,23 @@ pub struct Remote<T: InvokeUiSession> {
     lan_upgrade: bool,
     lan_offer: Option<OffererGuard>,
     lan_commit_deadline: Option<Instant>,
+    wan_upgrade_eligible: bool,
+    wan_upgrade: Option<WanUpgradeClient>,
+    wan_event_rx: Option<mpsc::UnboundedReceiver<WanClientEvent>>,
+}
+
+enum WanClientEvent {
+    LocalIce(String),
+    Connected(Result<(), String>),
+}
+
+struct WanUpgradeClient {
+    offerer: OffererGuard,
+    event_tx: mpsc::UnboundedSender<WanClientEvent>,
+    pending_remote_ice: Vec<String>,
+    answer_applied: bool,
+    deadline: Instant,
+    commit_deadline: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -165,6 +186,9 @@ impl<T: InvokeUiSession> Remote<T> {
             lan_upgrade: false,
             lan_offer: None,
             lan_commit_deadline: None,
+            wan_upgrade_eligible: false,
+            wan_upgrade: None,
+            wan_event_rx: None,
         }
     }
 
@@ -230,6 +254,16 @@ impl<T: InvokeUiSession> Remote<T> {
                         config::Config::get_option(keys::OPTION_API_SERVER),
                         config::Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
                     ));
+                self.wan_upgrade_eligible = conn_type == ConnType::DEFAULT_CONN
+                    && is_secured
+                    && kcp.is_none()
+                    && !peer.is_webrtc()
+                    && peer.is_websocket()
+                    && !self.handler.is_policy_relay()
+                    && !crate::is_udp_disabled()
+                    && crate::get_udp_punch_enabled()
+                    && crate::get_webrtc_enabled()
+                    && crate::remote_endpoint::is_public_hospital_ws(&rendezvous_server);
                 // Only WebRTC needs refining: its label names the transport that won the race,
                 // not the family ICE ended up nominating, and it is the one path where the two
                 // can disagree with the address the rendezvous observed.
@@ -289,12 +323,24 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 let mut last_recv_time = Instant::now();
+                let mut last_ws_ping = Instant::now();
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
                 loop {
                     let lan_commit_deadline = self.lan_commit_deadline;
+                    let wan_commit_deadline =
+                        self.wan_upgrade.as_ref().and_then(|w| w.commit_deadline);
+                    let wan_upgrade_deadline = self.wan_upgrade.as_ref().and_then(|w| {
+                        if w.commit_deadline.is_none() {
+                            Some(w.deadline)
+                        } else {
+                            None
+                        }
+                    });
+                    let commit_paused =
+                        lan_commit_deadline.is_some() || wan_commit_deadline.is_some();
                     tokio::select! {
                         _ = async move {
                             match lan_commit_deadline {
@@ -305,15 +351,63 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.on_establish_connection_error("LAN WebRTC confirmation timed out".to_owned());
                             break;
                         }
+                        _ = async move {
+                            match wan_commit_deadline {
+                                Some(deadline) => time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            log::warn!("WAN WebRTC/UDP commit confirmation timed out, reconnecting");
+                            self.clear_wan_upgrade();
+                            #[cfg(feature = "flutter")]
+                            self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                            #[cfg(not(feature = "flutter"))]
+                            self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                            break;
+                        }
+                        _ = async move {
+                            match wan_upgrade_deadline {
+                                Some(deadline) => time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            self.abort_wan_upgrade(&mut peer, "timeout 6s").await;
+                        }
+                        ev = async {
+                            match self.wan_event_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if !commit_paused => {
+                            match ev {
+                                Some(ev) => self.handle_wan_client_event(ev, &mut peer).await,
+                                None => self.wan_event_rx = None,
+                            }
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if self.is_connected
+                                            && !self.sent_close_reason
+                                            && peer.is_websocket()
+                                            && !self.handler.is_restarting_remote_device()
+                                        {
+                                            crate::remote_endpoint::invalidate_route();
+                                            log::info!("WebSocket relay error mid-session ({}), triggering auto-reconnect", err);
+                                            #[cfg(feature = "flutter")]
+                                            self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                            #[cfg(not(feature = "flutter"))]
+                                            self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                        } else {
+                                            crate::remote_endpoint::invalidate_route();
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
                                         last_recv_time = Instant::now();
+                                        last_ws_ping = Instant::now();
                                         if !received {
                                             received = true;
                                             self.handler.update_received(true);
@@ -328,6 +422,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                } else if self.is_connected
+                                    && !self.sent_close_reason
+                                    && peer.is_websocket()
+                                {
+                                    crate::remote_endpoint::invalidate_route();
+                                    log::info!("WebSocket relay reset mid-session, triggering auto-reconnect");
+                                    #[cfg(feature = "flutter")]
+                                    self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                    #[cfg(not(feature = "flutter"))]
+                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 } else {
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
@@ -336,18 +440,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         // The commit is the final outbound frame on the old stream.
-                        d = self.receiver.recv(), if lan_commit_deadline.is_none() => {
+                        d = self.receiver.recv(), if !commit_paused => {
                             if let Some(d) = d {
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
                             }
                         }
-                        _msg = rx_clip_client.recv(), if lan_commit_deadline.is_none() => {
+                        _msg = rx_clip_client.recv(), if !commit_paused => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
-                        _ = self.timer.tick(), if lan_commit_deadline.is_none() => {
+                        _ = self.timer.tick(), if !commit_paused => {
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
@@ -400,6 +504,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
+                            if peer.is_websocket()
+                                && !commit_paused
+                                && last_ws_ping.elapsed() >= WS_RELAY_PING_INTERVAL
+                            {
+                                last_ws_ping = Instant::now();
+                                if let Err(err) = peer.send_ws_ping().await {
+                                    log::warn!("WebSocket relay ping failed: {}", err);
+                                }
+                            }
                             let elapsed = fps_instant.elapsed().as_millis();
                             if elapsed < 1000 {
                                 continue;
@@ -441,6 +554,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 self.clear_lan_offer();
+                self.clear_wan_upgrade();
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -460,6 +574,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
+                crate::remote_endpoint::invalidate_route();
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
@@ -1668,6 +1783,208 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn clear_wan_upgrade(&mut self) {
+        self.wan_upgrade = None;
+        self.wan_event_rx = None;
+    }
+
+    async fn abort_wan_upgrade(&mut self, peer: &mut Stream, reason: &str) {
+        if self.wan_upgrade.is_some() {
+            log::debug!("Aborting WAN WebRTC/UDP upgrade ({}); staying on WebSocket", reason);
+            let mut abort = WanWebrtc::new();
+            abort.set_abort(true);
+            let mut msg = Message::new();
+            msg.set_wan_webrtc(abort);
+            let _ = time::timeout(Duration::from_secs(1), peer.send(&msg)).await;
+        }
+        self.clear_wan_upgrade();
+    }
+
+    async fn start_wan_upgrade(&mut self, peer: &mut Stream) {
+        if !self.wan_upgrade_eligible || self.wan_upgrade.is_some() || peer.is_webrtc() {
+            return;
+        }
+        self.wan_upgrade_eligible = false;
+        let created = time::timeout(
+            Duration::from_secs(2),
+            WebRTCStream::new_wan_upgrade("", config::CONNECT_TIMEOUT),
+        )
+        .await;
+        let Ok(Ok(rtc)) = created else {
+            log::debug!("Skipping WAN WebRTC/UDP upgrade: offerer setup failed or timed out");
+            return;
+        };
+        let offer = rtc.local_endpoint().to_owned();
+        let ice_rx = rtc.take_local_ice_rx();
+        let offerer = OffererGuard::new(rtc);
+        let mut wan = WanWebrtc::new();
+        wan.set_offer(offer);
+        let mut msg = Message::new();
+        msg.set_wan_webrtc(wan);
+        if !matches!(
+            time::timeout(Duration::from_secs(2), peer.send(&msg)).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        if let Some(mut ice_rx) = ice_rx {
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                while let Some(candidate) = ice_rx.recv().await {
+                    if tx.send(WanClientEvent::LocalIce(candidate)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        self.wan_upgrade = Some(WanUpgradeClient {
+            offerer,
+            event_tx,
+            pending_remote_ice: Vec::new(),
+            answer_applied: false,
+            deadline: Instant::now() + WAN_WEBRTC_UPGRADE_TIMEOUT,
+            commit_deadline: None,
+        });
+        self.wan_event_rx = Some(event_rx);
+    }
+
+    async fn handle_wan_client_event(&mut self, ev: WanClientEvent, peer: &mut Stream) {
+        match ev {
+            WanClientEvent::LocalIce(candidate) => {
+                if self
+                    .wan_upgrade
+                    .as_ref()
+                    .is_some_and(|w| w.commit_deadline.is_none())
+                {
+                    let mut wan = WanWebrtc::new();
+                    wan.set_ice_candidate(candidate);
+                    let mut msg = Message::new();
+                    msg.set_wan_webrtc(wan);
+                    let _ = time::timeout(Duration::from_secs(1), peer.send(&msg)).await;
+                }
+            }
+            WanClientEvent::Connected(Ok(())) => {
+                let can_commit = self
+                    .wan_upgrade
+                    .as_ref()
+                    .is_some_and(|w| w.commit_deadline.is_none() && w.offerer.stream().is_some());
+                if !can_commit {
+                    return;
+                }
+                let mut wan = WanWebrtc::new();
+                wan.set_commit(true);
+                let mut msg = Message::new();
+                msg.set_wan_webrtc(wan);
+                if matches!(
+                    time::timeout(Duration::from_secs(2), peer.send(&msg)).await,
+                    Ok(Ok(()))
+                ) {
+                    if let Some(w) = self.wan_upgrade.as_mut() {
+                        w.commit_deadline = Some(Instant::now() + WAN_WEBRTC_COMMIT_TIMEOUT);
+                    }
+                } else {
+                    self.abort_wan_upgrade(peer, "commit send failed").await;
+                }
+            }
+            WanClientEvent::Connected(Err(err)) => {
+                self.abort_wan_upgrade(peer, &err).await;
+            }
+        }
+    }
+
+    async fn handle_wan_webrtc(&mut self, msg: WanWebrtc, peer: &mut Stream) -> bool {
+        match msg.union {
+            Some(wan_webrtc::Union::Answer(answer)) => {
+                let Some(w) = self.wan_upgrade.as_mut() else {
+                    return true;
+                };
+                if w.answer_applied || w.commit_deadline.is_some() {
+                    return true;
+                }
+                let Some(rtc) = w.offerer.stream().cloned() else {
+                    self.abort_wan_upgrade(peer, "missing offerer").await;
+                    return true;
+                };
+                if let Err(err) = rtc.set_remote_endpoint(&answer).await {
+                    let reason = format!("set remote answer failed: {err}");
+                    self.abort_wan_upgrade(peer, &reason).await;
+                    return true;
+                }
+                for candidate in w.pending_remote_ice.drain(..) {
+                    let _ = rtc.add_remote_ice_candidate(&candidate).await;
+                }
+                w.answer_applied = true;
+                let mut wait_rtc = rtc;
+                let tx = w.event_tx.clone();
+                tokio::spawn(async move {
+                    let res = wait_rtc
+                        .wait_connected(WAN_WEBRTC_UPGRADE_TIMEOUT.as_millis() as u64)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(WanClientEvent::Connected(res));
+                });
+                true
+            }
+            Some(wan_webrtc::Union::IceCandidate(candidate)) => {
+                let rtc_to_apply = if let Some(w) = self.wan_upgrade.as_mut() {
+                    if w.answer_applied {
+                        w.offerer.stream().cloned()
+                    } else {
+                        if w.pending_remote_ice.len() >= MAX_WAN_PENDING_ICE {
+                            w.pending_remote_ice.remove(0);
+                        }
+                        w.pending_remote_ice.push(candidate);
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(rtc) = rtc_to_apply {
+                    let _ = rtc.add_remote_ice_candidate(&candidate).await;
+                }
+                true
+            }
+            Some(wan_webrtc::Union::Accepted(true)) => {
+                let is_committing = self
+                    .wan_upgrade
+                    .as_ref()
+                    .is_some_and(|w| w.commit_deadline.is_some());
+                if !is_committing {
+                    return true;
+                }
+                let Some(w) = self.wan_upgrade.take() else {
+                    return false;
+                };
+                self.wan_event_rx = None;
+                let Some(candidate) = w.offerer.into_inner() else {
+                    return false;
+                };
+                let selected_pair = candidate.selected_candidate_pair().await;
+                let relayed = candidate.is_relayed().await.unwrap_or(false);
+                candidate.mark_authenticated();
+                *peer = Stream::WebRTC(candidate);
+                self.handler.update_direct(Some(!relayed));
+                self.handler.set_connection_type(
+                    true,
+                    !relayed,
+                    if relayed { "WebRTC/TURN" } else { "WebRTC/UDP" },
+                );
+                log::info!(
+                    "Upgraded remote session to WAN WebRTC/UDP (pair: {}, direct: {})",
+                    selected_pair.as_deref().unwrap_or("unknown"),
+                    !relayed
+                );
+                true
+            }
+            Some(wan_webrtc::Union::Abort(_)) => {
+                self.clear_wan_upgrade();
+                true
+            }
+            _ => true,
+        }
+    }
+
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             if self.lan_commit_deadline.is_some()
@@ -1723,6 +2040,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::LanWebrtc(message)) => {
                     return self.handle_lan_webrtc(message, peer).await;
+                }
+                Some(message::Union::WanWebrtc(message)) => {
+                    return self.handle_wan_webrtc(message, peer).await;
                 }
                 Some(message::Union::LoginResponse(lr)) => match lr.union {
                     Some(login_response::Union::Error(err)) => {
@@ -1805,6 +2125,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.load_last_jobs();
                         }
 
+                        if !self.is_connected && self.wan_upgrade_eligible {
+                            self.start_wan_upgrade(peer).await;
+                        }
                         self.is_connected = true;
                     }
                     _ => {}
