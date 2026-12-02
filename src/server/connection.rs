@@ -2270,13 +2270,19 @@ impl Connection {
                 }
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_millis(3200);
+        let preferred_local_ip = Some(self.stream.local_addr().ip());
         let result = time::timeout_at(
             deadline,
-            WebRTCStream::new_lan(&self.lr.lan_webrtc_offer, SEND_TIMEOUT_VIDEO),
+            WebRTCStream::new_lan_for(
+                &self.lr.lan_webrtc_offer,
+                preferred_local_ip,
+                SEND_TIMEOUT_VIDEO,
+            ),
         )
         .await;
         let Ok(Ok(candidate)) = result else {
+            log::debug!("Skipping LAN WebRTC/UDP upgrade: answerer setup failed or timed out");
             return true;
         };
         let mut candidate = Candidate(Some(candidate));
@@ -2284,6 +2290,7 @@ impl Connection {
             return true;
         };
         let Ok(Ok(answer)) = time::timeout_at(deadline, rtc.get_local_endpoint()).await else {
+            log::debug!("Skipping LAN WebRTC/UDP upgrade: answerer candidate gathering timed out");
             return true;
         };
         let mut upgrade = LanWebrtc::new();
@@ -2296,7 +2303,10 @@ impl Connection {
         let mut queued = 0usize;
         loop {
             let frame = match time::timeout_at(deadline, self.stream.next()).await {
-                Err(_) => return true,
+                Err(_) => {
+                    log::debug!("LAN WebRTC/UDP upgrade timed out waiting for commit; staying on current transport");
+                    return true;
+                }
                 Ok(Some(Ok(frame))) => frame,
                 _ => return false,
             };
@@ -2319,6 +2329,7 @@ impl Connection {
         if remaining == 0 || rtc.wait_connected(remaining).await.is_err() {
             return false;
         }
+        let selected_pair = rtc.selected_candidate_pair().await;
         let mut accepted = LanWebrtc::new();
         accepted.set_accepted(true);
         let mut msg = Message::new();
@@ -2332,7 +2343,10 @@ impl Connection {
         };
         self.stream = super::Stream::WebRTC(rtc);
         self.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
-        log::info!("Accepted LAN WebRTC/UDP remote session");
+        log::info!(
+            "Accepted LAN WebRTC/UDP remote session (pair: {})",
+            selected_pair.as_deref().unwrap_or("unknown")
+        );
         true
     }
 

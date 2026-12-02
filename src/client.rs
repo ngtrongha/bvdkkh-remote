@@ -491,9 +491,15 @@ impl Client {
             }
         };
 
+        // On the hospital's internal OSS hbbs (1.1.16), rendezvous KeyExchange, UDP TestNatRequest
+        // and public IPv6 STUN are unavailable; LAN sessions authenticate with the hospital key
+        // over TCP/direct punch first and then upgrade to direct LAN WebRTC/UDP inside io_loop.
+        let is_hospital_lan =
+            !use_ws() && crate::remote_endpoint::is_internal_host(&rendezvous_server);
+
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        if !is_hospital_lan && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::test_ipv6().await;
         }
 
@@ -501,7 +507,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if !is_hospital_lan && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -519,15 +525,17 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::get_ipv6_socket().await
-        } else {
-            None
-        };
+        let ipv6 =
+            if !is_hospital_lan && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+                crate::get_ipv6_socket().await
+            } else {
+                None
+            };
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+        let webrtc_offerer =
+            if !is_hospital_lan && Self::should_create_webrtc_offerer(&interface) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.

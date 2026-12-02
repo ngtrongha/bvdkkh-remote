@@ -764,7 +764,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
-                self.prepare_lan_offer().await;
+                self.prepare_lan_offer(peer).await;
                 self.handler
                     .handle_login_from_ui(os_username, os_password, password, remember, peer)
                     .await;
@@ -1567,27 +1567,36 @@ impl<T: InvokeUiSession> Remote<T> {
         self.handler.lc.write().unwrap().lan_webrtc_offer.clear();
     }
 
-    async fn prepare_lan_offer(&mut self) {
+    async fn prepare_lan_offer(&mut self, peer: &Stream) {
         if !self.lan_upgrade || self.lan_commit_deadline.is_some() {
             return;
         }
         self.clear_lan_offer();
-        let prepared = time::timeout(Duration::from_millis(850), async {
+        let preferred_local_ip = Some(peer.local_addr().ip());
+        let prepared = time::timeout(Duration::from_millis(1200), async {
             if crate::api_endpoint::resolve_url(crate::api_endpoint::INTERNAL.to_owned()).await
                 != crate::api_endpoint::INTERNAL
             {
                 return None;
             }
             let offer = OffererGuard::new(
-                WebRTCStream::new_lan("", config::CONNECT_TIMEOUT).await.ok()?,
+                WebRTCStream::new_lan_for("", preferred_local_ip, config::CONNECT_TIMEOUT)
+                    .await
+                    .ok()?,
             );
             let endpoint = offer.stream()?.get_local_endpoint().await.ok()?;
             Some((offer, endpoint))
         })
         .await;
-        if let Ok(Some((offer, endpoint))) = prepared {
-            self.handler.lc.write().unwrap().lan_webrtc_offer = endpoint;
-            self.lan_offer = Some(offer);
+        match prepared {
+            Ok(Some((offer, endpoint))) => {
+                self.handler.lc.write().unwrap().lan_webrtc_offer = endpoint;
+                self.lan_offer = Some(offer);
+            }
+            Err(_) => {
+                log::warn!("Timed out preparing LAN WebRTC/UDP offer (1200ms); continuing on current transport");
+            }
+            Ok(None) => {}
         }
     }
 
@@ -1602,14 +1611,31 @@ impl<T: InvokeUiSession> Remote<T> {
                 else {
                     return true;
                 };
-                let made_connection = time::timeout(Duration::from_millis(1300), async {
+                let started = Instant::now();
+                let made_connection = time::timeout(Duration::from_millis(2500), async {
                     candidate.set_remote_endpoint(&answer).await?;
                     candidate.wait_connected(0).await
                 })
                 .await;
-                if !matches!(made_connection, Ok(Ok(()))) {
-                    self.clear_lan_offer();
-                    return true;
+                match made_connection {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            "LAN WebRTC/UDP upgrade failed after {:?}: {}; staying on current transport",
+                            started.elapsed(),
+                            err
+                        );
+                        self.clear_lan_offer();
+                        return true;
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "LAN WebRTC/UDP upgrade timed out after {:?}; staying on current transport",
+                            started.elapsed()
+                        );
+                        self.clear_lan_offer();
+                        return true;
+                    }
                 }
                 let mut control = LanWebrtc::new();
                 control.set_commit(true);
@@ -1626,12 +1652,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 else {
                     return false;
                 };
+                let selected_pair = candidate.selected_candidate_pair().await;
                 candidate.mark_authenticated();
                 *peer = Stream::WebRTC(candidate);
                 self.clear_lan_offer();
                 self.handler.update_direct(Some(true));
                 self.handler.set_connection_type(true, true, "WebRTC/UDP");
-                log::info!("Upgraded remote session to LAN WebRTC/UDP");
+                log::info!(
+                    "Upgraded remote session to LAN WebRTC/UDP (pair: {})",
+                    selected_pair.as_deref().unwrap_or("unknown")
+                );
                 true
             }
             _ => true,
@@ -1682,7 +1712,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
-                    self.prepare_lan_offer().await;
+                    self.prepare_lan_offer(peer).await;
                     if !self
                         .handler
                         .handle_hash(&self.handler.password.clone(), hash, peer)

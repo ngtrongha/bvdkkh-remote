@@ -9,6 +9,14 @@ pub const INTERNAL_HOST: &str = "connect.bvkhanhhoa.cloud";
 const LEGACY_INTERNAL_HOST: &str = "172.16.3.28";
 const PUBLIC_HOST: &str = "danhba.bvkhanhhoa.cloud";
 
+pub fn is_internal_host(host: &str) -> bool {
+    let host = match host.rsplit_once(':') {
+        Some((host, "21116" | "21117" | "21118" | "21119")) => host,
+        _ => host,
+    };
+    matches!(host, INTERNAL_HOST | LEGACY_INTERNAL_HOST)
+}
+
 fn hospital_host(host: &str) -> bool {
     let host = match host.rsplit_once(':') {
         Some((host, "21116" | "21117" | "21118" | "21119")) => host,
@@ -97,6 +105,8 @@ pub async fn select_server() -> Option<String> {
         // Re-register on the new transport without closing established sessions.
         #[cfg(not(target_os = "ios"))]
         crate::RendezvousMediator::restart();
+        // Re-evaluate NAT type so returning from public WSS to LAN clears stale SYMMETRIC state.
+        crate::test_nat_type();
     }
     Some(Config::get_rendezvous_server())
 }
@@ -140,6 +150,10 @@ mod tests {
         );
         assert!(!hospital_host("connect.bvkhanhhoa.cloud:21120"));
         assert!(!hospital_host("connect.bvkhanhhoa.cloud.example"));
+        assert!(is_internal_host("connect.bvkhanhhoa.cloud:21116"));
+        assert!(is_internal_host("172.16.3.28:21116"));
+        assert!(!is_internal_host("danhba.bvkhanhhoa.cloud:21116"));
+        assert!(!is_internal_host("custom.example:21116"));
     }
 
     #[test]
