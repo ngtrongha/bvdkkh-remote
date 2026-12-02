@@ -17,8 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const INTERNAL: &str = "http://connect.bvkhanhhoa.cloud:21114";
-const LEGACY_INTERNAL: &str = "http://172.16.3.28:21114";
+pub const INTERNAL: &str = "http://172.16.3.28:21114";
+const LEGACY_INTERNAL: &str = "http://connect.bvkhanhhoa.cloud:21114";
 pub const PUBLIC: &str = "https://danhba.bvkhanhhoa.cloud";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);

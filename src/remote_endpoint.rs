@@ -5,8 +5,8 @@
 use base::config::keys;
 use hbb_common::config::{self, Config};
 
-pub const INTERNAL_HOST: &str = "connect.bvkhanhhoa.cloud";
-const LEGACY_INTERNAL_HOST: &str = "172.16.3.28";
+pub const INTERNAL_HOST: &str = "172.16.3.28";
+const LEGACY_INTERNAL_HOST: &str = "connect.bvkhanhhoa.cloud";
 const PUBLIC_HOST: &str = "danhba.bvkhanhhoa.cloud";
 
 pub fn is_internal_host(host: &str) -> bool {
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(route(false), ("danhba.bvkhanhhoa.cloud", "https://danhba.bvkhanhhoa.cloud", "Y"));
         assert_eq!(
             route(true),
-            ("connect.bvkhanhhoa.cloud", "http://connect.bvkhanhhoa.cloud:21114", "N"),
+            ("172.16.3.28", "http://172.16.3.28:21114", "N"),
         );
     }
 
@@ -148,6 +148,11 @@ mod tests {
             "connect.bvkhanhhoa.cloud:21117",
             crate::api_endpoint::INTERNAL,
         ));
+        assert!(managed(
+            LEGACY_INTERNAL_HOST,
+            "connect.bvkhanhhoa.cloud:21117",
+            "http://connect.bvkhanhhoa.cloud:21114",
+        ));
         assert_eq!(
             relay_for_route(LEGACY_INTERNAL_HOST.to_owned(), INTERNAL_HOST),
             INTERNAL_HOST,
@@ -158,6 +163,7 @@ mod tests {
         );
         assert!(!hospital_host("connect.bvkhanhhoa.cloud:21120"));
         assert!(!hospital_host("connect.bvkhanhhoa.cloud.example"));
+        assert!(!hospital_host("172.16.3.28:21120"));
         assert!(is_internal_host("connect.bvkhanhhoa.cloud:21116"));
         assert!(is_internal_host("172.16.3.28:21116"));
         assert!(!is_internal_host("danhba.bvkhanhhoa.cloud:21116"));
