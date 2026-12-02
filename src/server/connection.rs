@@ -357,11 +357,27 @@ impl TerminalUserToken {
         }
     }
 }
+const WAN_RELAY_SOFT_FPS_CAP: u32 = 30;
+
+struct WanAnswererState {
+    stream: Option<hbb_common::webrtc::WebRTCStream>,
+    deadline: Instant,
+}
+
+impl Drop for WanAnswererState {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.close_detached();
+        }
+    }
+}
+
 pub struct Connection {
     inner: ConnInner,
     display_idx: usize,
     stream: super::Stream,
     lan_pending: std::collections::VecDeque<bytes::BytesMut>,
+    wan_upgrade: Option<WanAnswererState>,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -591,6 +607,7 @@ impl Connection {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             lan_pending: Default::default(),
+            wan_upgrade: None,
             authorized: false,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
@@ -1145,6 +1162,9 @@ impl Connection {
                                 continue;
                             }
                         }
+                        Some(message::Union::WanWebrtc(_)) if conn.stream.is_webrtc() => {
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -1189,6 +1209,14 @@ impl Connection {
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
                     #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
+                    if conn
+                        .wan_upgrade
+                        .as_ref()
+                        .is_some_and(|s| Instant::now() >= s.deadline)
+                    {
+                        log::debug!("WAN WebRTC/UDP answerer timed out; cleaning up");
+                        conn.wan_upgrade = None;
+                    }
                 }
                 _ = test_delay_timer.tick() => {
                     if last_recv_time.elapsed() >= SEC30 {
@@ -2348,6 +2376,124 @@ impl Connection {
             selected_pair.as_deref().unwrap_or("unknown")
         );
         true
+    }
+
+    async fn send_wan_webrtc_abort(&mut self) {
+        use base::message_proto::WanWebrtc;
+        let mut abort = WanWebrtc::new();
+        abort.set_abort(true);
+        let mut msg = Message::new();
+        msg.set_wan_webrtc(abort);
+        self.send(msg).await;
+    }
+
+    async fn handle_wan_webrtc(&mut self, msg: WanWebrtc) {
+        use base::message_proto::{wan_webrtc, WanWebrtc};
+        use hbb_common::webrtc::WebRTCStream;
+
+        match msg.union {
+            Some(wan_webrtc::Union::Offer(offer)) => {
+                if self.is_authed_remote_conn() && !self.stream.is_webrtc() {
+                    video_service::VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .user_transport_fps_cap(self.inner.id(), Some(WAN_RELAY_SOFT_FPS_CAP));
+                }
+                if !self.is_authed_remote_conn()
+                    || !self.stream.is_secured()
+                    || self.stream.is_webrtc()
+                    || Config::is_proxy()
+                    || crate::is_udp_disabled()
+                    || !crate::get_udp_punch_enabled()
+                    || !crate::get_webrtc_enabled()
+                    || !Config::get_option(keys::OPTION_WHITELIST).trim().is_empty()
+                    || self.wan_upgrade.is_some()
+                {
+                    self.send_wan_webrtc_abort().await;
+                    return;
+                }
+                let created = time::timeout(
+                    Duration::from_secs(2),
+                    WebRTCStream::new_wan_upgrade(&offer, SEND_TIMEOUT_VIDEO),
+                )
+                .await;
+                let Ok(Ok(rtc)) = created else {
+                    log::debug!("Skipping WAN WebRTC/UDP upgrade: answerer setup failed or timed out");
+                    self.send_wan_webrtc_abort().await;
+                    return;
+                };
+                let answer = rtc.local_endpoint().to_owned();
+                let ice_rx = rtc.take_local_ice_rx();
+                self.wan_upgrade = Some(WanAnswererState {
+                    stream: Some(rtc),
+                    deadline: Instant::now() + Duration::from_secs(7),
+                });
+                let mut reply = WanWebrtc::new();
+                reply.set_answer(answer);
+                let mut out = Message::new();
+                out.set_wan_webrtc(reply);
+                self.send(out).await;
+                if let Some(mut ice_rx) = ice_rx {
+                    let mut inner = self.inner.clone();
+                    tokio::spawn(async move {
+                        while let Some(candidate) = ice_rx.recv().await {
+                            let mut ice = WanWebrtc::new();
+                            ice.set_ice_candidate(candidate);
+                            let mut out = Message::new();
+                            out.set_wan_webrtc(ice);
+                            inner.send(out.into());
+                        }
+                    });
+                }
+            }
+            Some(wan_webrtc::Union::IceCandidate(candidate)) => {
+                if let Some(rtc) = self.wan_upgrade.as_ref().and_then(|s| s.stream.as_ref()) {
+                    let _ = rtc.add_remote_ice_candidate(&candidate).await;
+                }
+            }
+            Some(wan_webrtc::Union::Commit(true)) => {
+                let Some(mut state) = self.wan_upgrade.take() else {
+                    return;
+                };
+                let Some(mut rtc) = state.stream.take() else {
+                    return;
+                };
+                if rtc.wait_connected(1500).await.is_err() {
+                    rtc.close_detached();
+                    self.send_wan_webrtc_abort().await;
+                    return;
+                }
+                let mut accepted = WanWebrtc::new();
+                accepted.set_accepted(true);
+                let mut out = Message::new();
+                out.set_wan_webrtc(accepted);
+                if !matches!(
+                    time::timeout(Duration::from_secs(2), self.stream.send(&out)).await,
+                    Ok(Ok(()))
+                ) {
+                    rtc.close_detached();
+                    return;
+                }
+                let selected_pair = rtc.selected_candidate_pair().await;
+                let relayed = rtc.is_relayed().await.unwrap_or(false);
+                rtc.mark_authenticated();
+                self.stream = super::Stream::WebRTC(rtc);
+                self.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
+                video_service::VIDEO_QOS
+                    .lock()
+                    .unwrap()
+                    .user_transport_fps_cap(self.inner.id(), None);
+                log::info!(
+                    "Upgraded remote session to WAN WebRTC/UDP (pair: {}, direct: {})",
+                    selected_pair.as_deref().unwrap_or("unknown"),
+                    !relayed
+                );
+            }
+            Some(wan_webrtc::Union::Abort(_)) => {
+                self.wan_upgrade = None;
+            }
+            _ => {}
+        }
     }
 
     fn is_remote(&self) -> bool {
@@ -4269,6 +4415,9 @@ impl Connection {
                     allow_err!(self.handle_terminal_action(action).await);
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     log::warn!("Terminal action received but not supported on this platform");
+                }
+                Some(message::Union::WanWebrtc(wan)) => {
+                    self.handle_wan_webrtc(wan).await;
                 }
                 _ => {}
             }
@@ -6315,6 +6464,7 @@ impl Connection {
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
+            Some(message::Union::WanWebrtc(_)) => "wan_webrtc",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
             Some(_) => "message.other",
             None => "empty",

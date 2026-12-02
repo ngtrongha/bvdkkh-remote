@@ -17,6 +17,14 @@ pub fn is_internal_host(host: &str) -> bool {
     matches!(host, INTERNAL_HOST | LEGACY_INTERNAL_HOST)
 }
 
+pub fn is_public_hospital_ws(host: &str) -> bool {
+    config::use_ws() && hospital_host(host) && !is_internal_host(host)
+}
+
+pub fn invalidate_route() {
+    crate::api_endpoint::invalidate(crate::api_endpoint::INTERNAL);
+}
+
 fn hospital_host(host: &str) -> bool {
     let host = match host.rsplit_once(':') {
         Some((host, "21116" | "21117" | "21118" | "21119")) => host,
@@ -162,5 +170,14 @@ mod tests {
         assert_eq!(relay_for_route("172.16.3.28:21119".to_owned(), PUBLIC_HOST), PUBLIC_HOST);
         assert_eq!(relay_for_route(PUBLIC_HOST.to_owned(), INTERNAL_HOST), INTERNAL_HOST);
         assert_eq!(relay_for_route("custom.example:21117".to_owned(), PUBLIC_HOST), "custom.example:21117");
+    }
+
+    #[test]
+    fn identifies_public_hospital_host_distinct_from_lan_and_foreign() {
+        assert!(hospital_host(PUBLIC_HOST) && !is_internal_host(PUBLIC_HOST));
+        assert!(hospital_host("danhba.bvkhanhhoa.cloud:21116") && !is_internal_host("danhba.bvkhanhhoa.cloud:21116"));
+        assert!(is_internal_host(INTERNAL_HOST));
+        assert!(is_internal_host(LEGACY_INTERNAL_HOST));
+        assert!(!hospital_host("custom.example:21116"));
     }
 }
