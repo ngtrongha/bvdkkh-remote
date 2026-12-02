@@ -1927,9 +1927,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 true
             }
             Some(wan_webrtc::Union::IceCandidate(candidate)) => {
-                let rtc_to_apply = if let Some(w) = self.wan_upgrade.as_mut() {
+                let apply = if let Some(w) = self.wan_upgrade.as_mut() {
                     if w.answer_applied {
-                        w.offerer.stream().cloned()
+                        w.offerer.stream().cloned().map(|rtc| (rtc, candidate))
                     } else {
                         if w.pending_remote_ice.len() >= MAX_WAN_PENDING_ICE {
                             w.pending_remote_ice.remove(0);
@@ -1940,7 +1940,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     None
                 };
-                if let Some(rtc) = rtc_to_apply {
+                if let Some((rtc, candidate)) = apply {
                     let _ = rtc.add_remote_ice_candidate(&candidate).await;
                 }
                 true
