@@ -35,6 +35,10 @@ html.darktheme {
     var(gray-bg-osx): rgba(15, 23, 42, 0.75);
 }
 
+html, body, button, input, textarea, select, menu, caption, table {
+    font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+}
+
 body {
     margin: 0;
     color: color(text);
