@@ -177,6 +177,7 @@ span.clear-input:hover {
     padding: 0;
     border: none;
     height: 1.5em;
+    font-family: Consolas, "Courier New", "Segoe UI", monospace;
 }
 
 .your-desktop > div {
@@ -549,10 +550,17 @@ div.device-info-row span.value {
 
 div.device-info-row span.copy-icon {
     color: color(lighter-text);
-    font-size: 0.8em;
     width: 16px;
-    text-align: right;
-    opacity: 0.6;
+    height: 16px;
+    opacity: 0.65;
+    vertical-align: middle;
+}
+
+div.device-info-row span.copy-icon svg {
+    size: 13px;
+    fill: color(lighter-text);
+    display: block;
+    margin: *;
 }
 
 div.device-info-divider {
@@ -575,6 +583,28 @@ button.button-support {
     height: 2.5em;
     cursor: pointer;
     box-shadow: 0 2px 4px rgba(225, 29, 72, 0.25);
+}
+
+button.button-support > span.btn-support-inner {
+    flow: horizontal;
+    width: *;
+}
+
+button.button-support > span.btn-support-inner > span.btn-support-content {
+    flow: horizontal;
+    margin-left: *;
+    margin-right: *;
+    border-spacing: 6px;
+}
+
+button.button-support > span.btn-support-inner > span.btn-support-content > span {
+    vertical-align: middle;
+}
+
+button.button-support svg {
+    size: 14px;
+    fill: white;
+    display: block;
 }
 
 button.button-support:hover {

@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/my_group.dart';
+import 'package:flutter_hbb/common/widgets/peer_category_selector.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -71,7 +72,6 @@ class _PeerTabPageState extends State<PeerTabPage>
       ({dynamic hint}) => gFFI.groupModel.pull(force: hint == null),
     ),
   ];
-  RelativeRect? mobileTabContextMenuPos;
 
   final isOptVisiableFixed = isOptionFixed(kOptionPeerTabVisible);
 
@@ -114,17 +114,22 @@ class _PeerTabPageState extends State<PeerTabPage>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Obx(() => SizedBox(
-              height: isMobile ? 44 : 32,
+              height: isMobile ? 48 : 44,
               child: Container(
                 padding: stateGlobal.isPortrait.isTrue
-                    ? const EdgeInsets.symmetric(horizontal: 2)
-                    : null,
+                    ? const EdgeInsets.symmetric(horizontal: 4)
+                    : const EdgeInsets.symmetric(horizontal: 12),
                 child: selectionWrap(Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
                         child: visibleContextMenuListener(
-                            _createSwitchBar(context))),
+                            _createSwitchBar(context)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     if (stateGlobal.isPortrait.isTrue)
                       ..._portraitRightActions(context)
                     else
@@ -132,139 +137,48 @@ class _PeerTabPageState extends State<PeerTabPage>
                   ],
                 )),
               ),
-            ).paddingOnly(right: stateGlobal.isPortrait.isTrue ? 0 : 12)),
+            )),
         _createPeersView(),
       ],
     );
   }
 
+  List<PeerCategoryOption> _buildCategoryOptions(PeerTabModel model) {
+    final result = <PeerCategoryOption>[];
+    for (final t in model.orders) {
+      if (t < 0 || t >= PeerTabModel.maxTabCount) continue;
+      if (!model.isEnabled[t]) continue;
+      result.add(PeerCategoryOption(
+        tabIndex: t,
+        label: model.tabTooltip(t),
+        icon: model.tabIcon(t),
+        visible: model.isVisibleEnabled[t],
+      ));
+    }
+    return result;
+  }
+
   Widget _createSwitchBar(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
-    var counter = -1;
-    final hairline = MyTheme.mobileHairline(context);
-    final mutedText = MyTheme.mobileMutedText(context);
-
-    return ReorderableListView(
-        buildDefaultDragHandles: false,
-        onReorder: model.reorder,
-        scrollDirection: Axis.horizontal,
-        physics: isMobile
-            ? const BouncingScrollPhysics()
-            : const NeverScrollableScrollPhysics(),
-        children: model.visibleEnabledOrderedIndexs.map((t) {
-          final selected = model.currentTab == t;
-          final color = selected
-              ? (isMobile
-                  ? MyTheme.accent
-                  : MyTheme.tabbar(context).selectedTextColor)
-              : (isMobile
-                  ? mutedText
-                  : MyTheme.tabbar(context).unSelectedTextColor
-                    ?..withOpacity(0.5));
-          final hover = false.obs;
-          final deco = BoxDecoration(
-              color: Theme.of(context).colorScheme.background,
-              borderRadius: BorderRadius.circular(6));
-          final decoBorder = BoxDecoration(
-              border: Border(
-            bottom: BorderSide(width: 2, color: color!),
-          ));
-          final mobilePillDeco = BoxDecoration(
-            color: selected
-                ? MyTheme.accent.withOpacity(0.14)
-                : MyTheme.mobileCard(context),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: selected ? MyTheme.accent.withOpacity(0.55) : hairline,
-              width: 1,
-            ),
-          );
-          counter += 1;
-          return ReorderableDragStartListener(
-              key: ValueKey(t),
-              index: counter,
-              child: isMobile
-                  ? Tooltip(
-                      preferBelow: false,
-                      message: model.tabTooltip(t),
-                      onTriggered: mobileShowTabVisibilityMenu,
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: isOptionFixed(kOptionPeerTabIndex)
-                            ? null
-                            : () async {
-                                await handleTabSelection(t);
-                                await bind.setLocalFlutterOption(
-                                    k: kOptionPeerTabIndex, v: t.toString());
-                              },
-                        child: Container(
-                          alignment: Alignment.center,
-                          decoration: mobilePillDeco,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
-                          margin: const EdgeInsets.symmetric(
-                              horizontal: 3, vertical: 4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(model.tabIcon(t), color: color, size: 16),
-                              const SizedBox(width: 6),
-                              Text(
-                                model.tabTooltip(t),
-                                style: TextStyle(
-                                  color: color,
-                                  fontSize: 12,
-                                  fontWeight: selected
-                                      ? FontWeight.w600
-                                      : FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    )
-                  : Obx(() => Tooltip(
-                        preferBelow: false,
-                        message: model.tabTooltip(t),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(6),
-                          child: Container(
-                            alignment: Alignment.center,
-                            decoration: hover.value
-                                ? (selected ? decoBorder : deco)
-                                : (selected ? decoBorder : null),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 4),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(model.tabIcon(t), color: color, size: 16),
-                                const SizedBox(width: 6),
-                                Text(
-                                  model.tabTooltip(t),
-                                  style: TextStyle(
-                                    color: color,
-                                    fontSize: 12,
-                                    fontWeight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ).paddingSymmetric(horizontal: 2),
-                          onTap: isOptionFixed(kOptionPeerTabIndex)
-                              ? null
-                              : () async {
-                                  await handleTabSelection(t);
-                                  await bind.setLocalFlutterOption(
-                                      k: kOptionPeerTabIndex, v: t.toString());
-                                },
-                          onHover: (value) => hover.value = value,
-                        ),
-                      )));
-        }).toList());
+    return PeerCategorySelector(
+      options: _buildCategoryOptions(model),
+      currentTab: model.currentTab,
+      isMobileLayout: isMobile,
+      selectionLocked: isOptionFixed(kOptionPeerTabIndex),
+      visibilityLocked: isOptVisiableFixed,
+      listenable: model,
+      getLatestOptions: () => _buildCategoryOptions(model),
+      closeLabel: translate('Close'),
+      onSelectTab: (t) async {
+        await handleTabSelection(t);
+        await bind.setLocalFlutterOption(
+            k: kOptionPeerTabIndex, v: t.toString());
+      },
+      onToggleVisible: (tabIndex, visible) {
+        model.setTabVisible(tabIndex, visible);
+      },
+      onReorderVisible: model.reorder,
+    );
   }
 
   Widget _createPeersView() {
@@ -341,53 +255,9 @@ class _PeerTabPageState extends State<PeerTabPage>
     );
   }
 
-  void mobileShowTabVisibilityMenu() {
-    final model = gFFI.peerTabModel;
-    final items = List<PopupMenuItem>.empty(growable: true);
-    for (int i = 0; i < PeerTabModel.maxTabCount; i++) {
-      if (!model.isEnabled[i]) continue;
-      items.add(PopupMenuItem(
-        height: kMinInteractiveDimension * 0.8,
-        onTap: isOptVisiableFixed
-            ? null
-            : () => model.setTabVisible(i, !model.isVisibleEnabled[i]),
-        enabled: !isOptVisiableFixed,
-        child: Row(
-          children: [
-            Checkbox(
-                value: model.isVisibleEnabled[i],
-                onChanged: isOptVisiableFixed
-                    ? null
-                    : (_) {
-                        model.setTabVisible(i, !model.isVisibleEnabled[i]);
-                        if (Navigator.canPop(context)) {
-                          Navigator.pop(context);
-                        }
-                      }),
-            Expanded(child: Text(model.tabTooltip(i))),
-          ],
-        ),
-      ));
-    }
-    if (mobileTabContextMenuPos != null) {
-      showMenu(
-          context: context, position: mobileTabContextMenuPos!, items: items);
-    }
-  }
-
   Widget visibleContextMenuListener(Widget child) {
     if (!(isDesktop || isWebDesktop)) {
-      return GestureDetector(
-        onLongPressDown: (e) {
-          final x = e.globalPosition.dx;
-          final y = e.globalPosition.dy;
-          mobileTabContextMenuPos = RelativeRect.fromLTRB(x, y, x, y);
-        },
-        onLongPressUp: () {
-          mobileShowTabVisibilityMenu();
-        },
-        child: child,
-      );
+      return child;
     } else {
       return Listener(
           onPointerDown: (e) {
@@ -634,7 +504,7 @@ class _PeerTabPageState extends State<PeerTabPage>
   List<Widget> _landscapeRightActions(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
     return [
-      const PeerSearchBar().marginOnly(right: 13),
+      const PeerSearchBar().marginOnly(right: 8),
       _createRefresh(
           index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
       _createRefresh(
@@ -658,9 +528,7 @@ class _PeerTabPageState extends State<PeerTabPage>
   List<Widget> _portraitRightActions(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
     final screenWidth = MediaQuery.of(context).size.width;
-    final leftIconSize = Theme.of(context).iconTheme.size ?? 24;
-    final leftActionsSize =
-        (leftIconSize + (4 + 4) * 2) * model.visibleEnabledOrderedIndexs.length;
+    const leftActionsSize = 156.0;
     final availableWidth = screenWidth - 10 * 2 - leftActionsSize - 2 * 2;
     final searchWidth = 120;
     final otherActionWidth = 18 + 10;
