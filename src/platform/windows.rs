@@ -1969,6 +1969,8 @@ fn setup_hospital_wallpaper_native() {
         }
     }
 
+    crate::privacy_mode::privacy_screen_config::sync_privacy_screen_config_background();
+
     let template_file = target_dir.join("wallpaper_template.jpg");
     let mut template_downloaded = false;
     if !remote_image_url.is_empty() {

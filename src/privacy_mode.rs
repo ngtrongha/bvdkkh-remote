@@ -15,6 +15,10 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod privacy_screen_config;
+#[cfg(windows)]
+pub mod win_curtain_window;
+#[cfg(windows)]
 pub mod win_exclude_from_capture;
 #[cfg(windows)]
 mod win_input;
@@ -124,6 +128,8 @@ lazy_static::lazy_static! {
         }
     };
 
+    static ref PRIVACY_ACTOR: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
     static ref PRIVACY_MODE: Arc<Mutex<Option<Box<dyn PrivacyMode>>>> = {
         let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
         if !get_supported_privacy_mode_impl().iter().any(|(k, _)| k == &cur_impl) {
@@ -211,6 +217,19 @@ fn get_supported_impl(impl_key: &str) -> String {
         cur_impl = DEFAULT_PRIVACY_MODE_IMPL.to_owned();
     }
     cur_impl
+}
+
+pub fn set_privacy_actor(name: String, id: String) {
+    if let Ok(mut lock) = PRIVACY_ACTOR.lock() {
+        *lock = (name, id);
+    }
+}
+
+pub fn get_privacy_actor() -> (String, String) {
+    PRIVACY_ACTOR
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 pub async fn turn_on_privacy(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {

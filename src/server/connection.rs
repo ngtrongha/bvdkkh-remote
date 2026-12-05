@@ -2259,6 +2259,22 @@ impl Connection {
         } else if sub_service {
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
+                #[cfg(windows)]
+                if self.privacy_mode && !privacy_mode::is_in_privacy_mode() {
+                    let actor_name = self.lr.my_name.clone();
+                    let actor_id = self.lr.my_id.clone();
+                    let auto_enable = tokio::task::spawn_blocking(move || {
+                        privacy_mode::privacy_screen_config::should_auto_enable(
+                            &actor_name,
+                            &actor_id,
+                        )
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if auto_enable {
+                        self.turn_on_privacy(String::new()).await;
+                    }
+                }
             }
         }
         true
@@ -5489,7 +5505,13 @@ impl Connection {
                 }
             }
 
-            let turn_on_res = privacy_mode::turn_on_privacy(&impl_key, self.inner.id).await;
+            let turn_on_res = {
+                privacy_mode::set_privacy_actor(
+                    self.lr.my_name.clone(),
+                    self.lr.my_id.clone(),
+                );
+                privacy_mode::turn_on_privacy(&impl_key, self.inner.id).await
+            };
             match turn_on_res {
                 Some(Ok(res)) => {
                     if res {
