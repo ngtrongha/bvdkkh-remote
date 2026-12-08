@@ -18,8 +18,18 @@ use std::{
 const UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_METADATA_SIDECAR_MAX_BYTES: u64 = 1024 * 1024;
 
+#[derive(Clone)]
+struct CachedBvdkkhReleaseArtifact {
+    release_id: String,
+    platform: String,
+    arch: String,
+    format: String,
+    artifact: VerifiedUpdateArtifact,
+}
+
 lazy_static::lazy_static! {
     static ref VERIFIED_UPDATE_ARTIFACT: Mutex<Option<VerifiedUpdateArtifact>> = Mutex::new(None);
+    static ref CACHED_BVDKKH_RELEASE_ARTIFACT: Mutex<Option<CachedBvdkkhReleaseArtifact>> = Mutex::new(None);
 }
 
 pub(crate) fn current_update_platform() -> &'static str {
@@ -121,11 +131,62 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     crate::update_metadata::verify_update_metadata(&metadata_bytes, &signature_bytes, requirements)
 }
 
-fn bvdkkh_update_artifact_from_release(
+pub(super) fn clear_cached_bvdkkh_release_artifact() {
+    *CACHED_BVDKKH_RELEASE_ARTIFACT.lock().unwrap() = None;
+}
+
+pub(super) fn cache_bvdkkh_release_artifact(
+    release: &serde_json::Value,
+    query: &UpdateArtifactQuery<'_>,
+) {
+    let Some(release_id) = release.get("tag_name").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Ok(display_version) = display_version_from_release_id(release_id) else {
+        return;
+    };
+    if let Ok(artifact) =
+        verified_bvdkkh_artifact_from_release_json(release, release_id, &display_version, query)
+    {
+        *CACHED_BVDKKH_RELEASE_ARTIFACT.lock().unwrap() = Some(CachedBvdkkhReleaseArtifact {
+            release_id: release_id.to_owned(),
+            platform: query.platform.to_owned(),
+            arch: query.arch.to_owned(),
+            format: query.format.to_owned(),
+            artifact,
+        });
+    }
+}
+
+fn cached_bvdkkh_release_artifact(
+    release_id: &str,
+    query: &UpdateArtifactQuery<'_>,
+) -> Option<VerifiedUpdateArtifact> {
+    CACHED_BVDKKH_RELEASE_ARTIFACT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|entry| {
+            entry.release_id == release_id
+                && entry.platform == query.platform
+                && entry.arch == query.arch
+                && entry.format == query.format
+        })
+        .map(|entry| entry.artifact.clone())
+}
+
+fn verified_bvdkkh_artifact_from_release_json(
+    release: &serde_json::Value,
     release_id: &str,
     display_version: &str,
     query: &UpdateArtifactQuery<'_>,
 ) -> ResultType<VerifiedUpdateArtifact> {
+    if release.get("tag_name").and_then(serde_json::Value::as_str) != Some(release_id)
+        || release.get("draft").and_then(serde_json::Value::as_bool) != Some(false)
+        || release.get("prerelease").and_then(serde_json::Value::as_bool) != Some(false)
+    {
+        bail!("Update is not a published stable release: {release_id}");
+    }
     let filename = super::release::artifact_filename(
         display_version,
         query,
@@ -135,6 +196,27 @@ fn bvdkkh_update_artifact_from_release(
     let download_url = format!(
         "https://github.com/ngtrongha/bvdkkh-remote-release/releases/download/{release_id}/{filename}"
     );
+    let (size, sha256) = super::release::asset_details(release, &filename).ok_or_else(|| {
+        hbb_common::anyhow::anyhow!("Release has no ready artifact with SHA256: {filename}")
+    })?;
+    Ok(VerifiedUpdateArtifact {
+        version: display_version.to_owned(),
+        url: download_url,
+        #[cfg(target_os = "macos")]
+        file_name: filename,
+        size,
+        sha256: sha256.to_ascii_lowercase(),
+    })
+}
+
+fn bvdkkh_update_artifact_from_release(
+    release_id: &str,
+    display_version: &str,
+    query: &UpdateArtifactQuery<'_>,
+) -> ResultType<VerifiedUpdateArtifact> {
+    if let Some(cached) = cached_bvdkkh_release_artifact(release_id, query) {
+        return Ok(cached);
+    }
     let api_url = format!(
         "https://api.github.com/repos/ngtrongha/bvdkkh-remote-release/releases/tags/{release_id}"
     );
@@ -146,23 +228,7 @@ fn bvdkkh_update_artifact_from_release(
         .send()?
         .error_for_status()?;
     let release: serde_json::Value = response.json()?;
-    if release.get("tag_name").and_then(serde_json::Value::as_str) != Some(release_id)
-        || release.get("draft").and_then(serde_json::Value::as_bool) != Some(false)
-        || release.get("prerelease").and_then(serde_json::Value::as_bool) != Some(false)
-    {
-        bail!("Update is not a published stable release: {release_id}");
-    }
-    let (size, sha256) = super::release::asset_details(&release, &filename).ok_or_else(|| {
-        hbb_common::anyhow::anyhow!("Release has no ready artifact with SHA256: {filename}")
-    })?;
-    Ok(VerifiedUpdateArtifact {
-        version: display_version.to_owned(),
-        url: download_url,
-        #[cfg(target_os = "macos")]
-        file_name: filename,
-        size,
-        sha256: sha256.to_ascii_lowercase(),
-    })
+    verified_bvdkkh_artifact_from_release_json(&release, release_id, display_version, query)
 }
 
 pub(super) fn legacy_windows_update() -> bool {
@@ -307,5 +373,60 @@ mod tests {
         ] {
             assert!(get_update_download_file_from_url(url).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn cached_bvdkkh_release_artifact_matches_tag_and_query_only() {
+        use serde_json::json;
+
+        clear_cached_bvdkkh_release_artifact();
+        let query = UpdateArtifactQuery {
+            platform: current_update_platform(),
+            arch: current_update_arch(),
+            format: current_update_format(false),
+        };
+        let filename = super::super::release::artifact_filename(
+            "1.5.20",
+            &query,
+            legacy_windows_update(),
+            cfg!(all(target_os = "windows", not(feature = "flutter"))),
+        );
+        let digest = "a".repeat(64);
+        let release = json!({
+            "tag_name": "v1.5.20",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": filename,
+                "size": 12345,
+                "state": "uploaded",
+                "digest": format!("sha256:{digest}")
+            }]
+        });
+
+        cache_bvdkkh_release_artifact(&release, &query);
+
+        let hit = cached_bvdkkh_release_artifact("v1.5.20", &query)
+            .expect("matching tag and query should hit cache");
+        assert_eq!(hit.version, "1.5.20");
+        assert_eq!(hit.size, 12345);
+        assert_eq!(hit.sha256, digest);
+
+        let other_arch = UpdateArtifactQuery {
+            platform: current_update_platform(),
+            arch: "other_arch",
+            format: current_update_format(false),
+        };
+        let other_format = UpdateArtifactQuery {
+            platform: current_update_platform(),
+            arch: current_update_arch(),
+            format: "other_fmt",
+        };
+        assert!(cached_bvdkkh_release_artifact("v1.5.19", &query).is_none());
+        assert!(cached_bvdkkh_release_artifact("v1.5.20", &other_arch).is_none());
+        assert!(cached_bvdkkh_release_artifact("v1.5.20", &other_format).is_none());
+
+        clear_cached_bvdkkh_release_artifact();
+        assert!(cached_bvdkkh_release_artifact("v1.5.20", &query).is_none());
     }
 }

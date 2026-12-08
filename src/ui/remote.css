@@ -44,3 +44,42 @@ table#remote-folder-view {
 table#local-folder-view {
     context-menu: selector(menu#local-folder-view);
 }
+
+div#privacy-toast {
+    position: fixed;
+    display: none;
+    bottom: 28px;
+    left: *;
+    right: *;
+    width: max-content;
+    max-width: 75%;
+    background: #161D27;
+    color: #F8FAFC;
+    border: 1px solid #273242;
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+    white-space: nowrap;
+    flow: horizontal;
+    vertical-align: middle;
+    border-spacing: 8px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+div#privacy-toast .toast-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: #0D9488;
+}
+
+div#privacy-toast .toast-dot.inactive {
+    background: #94A3B8;
+}
+
+div#privacy-toast .toast-dot.warning {
+    background: #F59E0B;
+}
