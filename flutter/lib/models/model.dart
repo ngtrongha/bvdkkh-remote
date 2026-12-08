@@ -41,6 +41,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../common/widgets/privacy_mode_toast.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -963,9 +964,17 @@ class FfiModel with ChangeNotifier {
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
-      showPrivacyFailedDialog(
-          sessionId, type, title, text, link, hasRetry, dialogManager);
+      final toastSpec = classifyPrivacyModeToast(type, text, tr: translate);
+      if (toastSpec != null) {
+        showPrivacyModeToast(
+          toastSpec,
+          overlay: globalKey.currentState?.overlay,
+        );
+      } else {
+        final hasRetry = evt['hasRetry'] == 'true';
+        showPrivacyFailedDialog(
+            sessionId, type, title, text, link, hasRetry, dialogManager);
+      }
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
       if (!hasRetry) {

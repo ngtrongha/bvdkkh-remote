@@ -299,7 +299,31 @@ function connecting() {
     handler.msgbox("connecting", "Connecting...", "Connection in progress. Please wait.");
 }
 
+function hidePrivacyToast() {
+    var el = $(#privacy-toast);
+    if (el) el.style#display = "none";
+}
+
+function showPrivacyToast(dotClass, msg) {
+    var el = $(#privacy-toast);
+    if (!el) return false;
+    self.timer(0, hidePrivacyToast);
+    el.content(<span class={dotClass} /><span>{msg}</span>);
+    el.style#display = "block";
+    self.timer(2500ms, hidePrivacyToast);
+    return true;
+}
+
 handler.msgbox = function(type, title, text, link = "", hasRetry=false) {
+    if (title == "Privacy mode") {
+        if (type == "custom-nocancel" && text == "Enter privacy mode") {
+            if (showPrivacyToast("toast-dot", translate("Enter privacy mode"))) return;
+        } else if (type == "custom-nocancel" && text == "Exit privacy mode") {
+            if (showPrivacyToast("toast-dot inactive", translate("Exit privacy mode"))) return;
+        } else if (text == "Peer exit" || text == "Turned off") {
+            if (showPrivacyToast("toast-dot warning", translate("Privacy mode") + ": " + translate(text))) return;
+        }
+    }
     // crash somehow (when input wrong password), even with small time, for example, 1ms
     self.timer(60ms, function() { msgbox(type, title, text, link, null, 180, 500, hasRetry); });
 }
