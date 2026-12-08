@@ -2078,7 +2078,7 @@ fn clear_software_update_url() {
 // Because the url is always `https://api.github.com/repos/ngtrongha/bvdkkh-remote-release/releases`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let url = "https://api.github.com/repos/ngtrongha/bvdkkh-remote-release/releases";
+    let url = "https://api.github.com/repos/ngtrongha/bvdkkh-remote-release/releases?per_page=10";
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(&url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
@@ -2086,7 +2086,8 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     let tls_type = tls_type.unwrap_or(TlsType::Rustls);
     let client = create_http_client_async(tls_type, false);
     let latest_release_response = match client.get(url)
-        .header(reqwest::header::USER_AGENT, "RustDesk")
+        .header(reqwest::header::USER_AGENT, "BVDKKH-Remote")
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await {
         Ok(resp) => {
@@ -2098,7 +2099,8 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
                 let tls_type = TlsType::NativeTls;
                 let client = create_http_client_async(tls_type, false);
                 let resp = client.get(url)
-                    .header(reqwest::header::USER_AGENT, "RustDesk")
+                    .header(reqwest::header::USER_AGENT, "BVDKKH-Remote")
+                    .timeout(std::time::Duration::from_secs(30))
                     .send()
                     .await?;
                 upsert_tls_cache(tls_url, tls_type, false);
@@ -2108,6 +2110,20 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
             }
         }
     };
+    if latest_release_response.status() == reqwest::StatusCode::FORBIDDEN
+        && latest_release_response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        let reset = latest_release_response
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown");
+        bail!("GitHub API rate limit exceeded (reset={})", reset);
+    }
     let bytes = latest_release_response.error_for_status()?.bytes().await?;
     let releases: Vec<serde_json::Value> = serde_json::from_slice(&bytes)?;
     

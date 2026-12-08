@@ -99,21 +99,57 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60 * 10);
 /// Retry interval when an update check fails (30 minutes).
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 30);
 const SESSION_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const RATE_LIMIT_RETRY_BASE: Duration = Duration::from_secs(60 * 60);
+const RETRY_JITTER_SECS: u64 = 60 * 15;
+const RATE_LIMIT_JITTER_SECS: u64 = 60 * 30;
+
+enum CheckOutcome {
+    UpToDate,
+    DeferredActiveSession,
+    UpdateLaunched,
+}
+
+fn retry_delay_for_error(err_msg: &str) -> Duration {
+    if err_msg.contains("rate limit exceeded") {
+        let jitter = hbb_common::rand::random::<u64>() % RATE_LIMIT_JITTER_SECS;
+        RATE_LIMIT_RETRY_BASE + Duration::from_secs(jitter)
+    } else {
+        let jitter = hbb_common::rand::random::<u64>() % RETRY_JITTER_SECS;
+        RETRY_INTERVAL + Duration::from_secs(jitter)
+    }
+}
+
+fn next_check_interval(outcome: CheckOutcome) -> Duration {
+    match outcome {
+        CheckOutcome::UpToDate => DUR_ONE_DAY,
+        CheckOutcome::DeferredActiveSession => SESSION_RETRY_INTERVAL,
+        CheckOutcome::UpdateLaunched => {
+            let jitter = hbb_common::rand::random::<u64>() % RETRY_JITTER_SECS;
+            RETRY_INTERVAL + Duration::from_secs(jitter)
+        }
+    }
+}
 
 pub(crate) fn latest_bvdkkh_release(
     releases: &[serde_json::Value],
 ) -> ResultType<Option<&serde_json::Value>> {
+    artifact::clear_cached_bvdkkh_release_artifact();
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
-    Ok(release::latest_release(
+    let query = current_update_artifact_query(update_msi);
+    let selected = release::latest_release(
         releases,
         crate::VERSION,
-        &current_update_artifact_query(update_msi),
+        &query,
         artifact::legacy_windows_update(),
         cfg!(all(target_os = "windows", not(feature = "flutter"))),
-    ))
+    );
+    if let Some(release) = selected {
+        artifact::cache_bvdkkh_release_artifact(release, &query);
+    }
+    Ok(selected)
 }
 
 pub fn update_controlling_session_count(count: usize) {
@@ -184,11 +220,15 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     let mut last_check_time = Instant::now();
     let mut pending_artifact = None;
     let mut check_interval = match check_update(false, &mut pending_artifact) {
-        Ok(true) => SESSION_RETRY_INTERVAL,
-        Ok(false) => DUR_ONE_DAY,
+        Ok(outcome) => next_check_interval(outcome),
         Err(e) => {
-            log::error!("Error checking for updates: {}", e);
-            RETRY_INTERVAL
+            let delay = retry_delay_for_error(&e.to_string());
+            log::error!(
+                "[updater] Error checking for updates (retry in {}s): {}",
+                delay.as_secs(),
+                e
+            );
+            delay
         }
     };
     loop {
@@ -206,16 +246,17 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
                     &mut pending_artifact,
                 ) {
                     Err(e) => {
-                        log::error!("Error checking for updates: {}", e);
-                        check_interval = RETRY_INTERVAL;
+                        let delay = retry_delay_for_error(&e.to_string());
+                        log::error!(
+                            "[updater] Error checking for updates (retry in {}s): {}",
+                            delay.as_secs(),
+                            e
+                        );
+                        check_interval = delay;
                     }
-                    Ok(pending) => {
+                    Ok(outcome) => {
                         last_check_time = Instant::now();
-                        check_interval = if pending {
-                            SESSION_RETRY_INTERVAL
-                        } else {
-                            DUR_ONE_DAY
-                        };
+                        check_interval = next_check_interval(outcome);
                     }
                 }
             }
@@ -227,36 +268,42 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
 fn check_update(
     manually: bool,
     pending_artifact: &mut Option<crate::update_metadata::VerifiedUpdateArtifact>,
-) -> ResultType<bool> {
+) -> ResultType<CheckOutcome> {
     // On macOS, auto-update is handled by check_update_as_root() in the service process.
     // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
     if !manually {
-        return Ok(false);
+        return Ok(CheckOutcome::UpToDate);
     }
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
     if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {
+        log::info!("[updater] Auto-update disabled by option, skipping check.");
         *pending_artifact = None;
-        return Ok(false);
+        return Ok(CheckOutcome::UpToDate);
     }
     if pending_artifact.is_some() && !has_no_active_conns() {
-        return Ok(true);
+        return Ok(CheckOutcome::DeferredActiveSession);
     }
+    let from_pending = pending_artifact.is_some();
     let artifact = if let Some(artifact) = pending_artifact.take() {
         artifact
     } else {
         do_check_software_update()?;
         let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
         if update_url.is_empty() {
-            return Ok(false);
+            log::info!(
+                "[updater] No newer stable update available (current={}).",
+                crate::VERSION
+            );
+            return Ok(CheckOutcome::UpToDate);
         }
         let update_format = current_update_format(update_msi);
         if update_format == "unknown" {
             log::debug!("Automatic update is not supported on this platform.");
-            return Ok(false);
+            return Ok(CheckOutcome::UpToDate);
         }
         let query = crate::update_metadata::UpdateArtifactQuery {
             platform: current_update_platform(),
@@ -269,8 +316,13 @@ fn check_update(
         let download_url = artifact.url.as_str();
         #[cfg(target_os = "windows")]
         let version = artifact.version.as_str();
-        #[cfg(target_os = "windows")]
-        log::debug!("New version available: {}", &version);
+        if !from_pending {
+            log::info!(
+                "[updater] Update {} available (current={}), ensuring verified download.",
+                artifact.version,
+                crate::VERSION
+            );
+        }
         let Some(file_path) = get_update_download_file_from_url(download_url) else {
             bail!("Failed to get the file path from the URL: {}", download_url);
         };
@@ -278,7 +330,7 @@ fn check_update(
         // Retain the verified download and retry after the remote session ends.
         if has_no_active_conns() {
             #[cfg(target_os = "windows")]
-            update_new_version(update_msi, version, &file_path, &artifact.sha256);
+            update_new_version(update_msi, version, &file_path, &artifact.sha256)?;
             #[cfg(target_os = "macos")]
             {
                 let Some(file_path) = file_path.to_str() else {
@@ -291,11 +343,15 @@ fn check_update(
                 )?;
             }
         } else {
+            log::info!(
+                "[updater] Verified update {} ready; deferring install until remote sessions end.",
+                artifact.version
+            );
             *pending_artifact = Some(artifact);
-            return Ok(true);
+            return Ok(CheckOutcome::DeferredActiveSession);
         }
     }
-    Ok(false)
+    Ok(CheckOutcome::UpdateLaunched)
 }
 
 #[cfg(target_os = "windows")]
@@ -327,107 +383,102 @@ fn verified_update_path(
 }
 
 #[cfg(target_os = "windows")]
-fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf, expected_sha256: &str) {
+fn update_new_version(
+    update_msi: bool,
+    version: &str,
+    file_path: &PathBuf,
+    expected_sha256: &str,
+) -> ResultType<()> {
     log::debug!(
         "New version is downloaded, update begin, update msi: {update_msi}, version: {version}, file: {:?}",
         file_path.to_str()
     );
-    if let Some(p) = file_path.to_str() {
-        if let Some(session_id) = crate::platform::get_current_process_session_id() {
-            if update_msi {
-                let Some((update_file, update_path)) =
-                    verified_update_path(p, expected_sha256, "msi", file_path)
-                else {
-                    return;
-                };
-                let result = crate::platform::update_me_msi(&update_path, expected_sha256, true);
-                update_file.cleanup();
-                match result {
-                    Ok(_) => {
-                        log::debug!("New version \"{}\" updated.", version);
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Failed to install the new msi version  \"{}\": {}",
-                            version,
-                            e
-                        );
-                        remove_update_file(file_path);
-                    }
-                }
-            } else {
-                let Some((update_file, update_path)) =
-                    verified_update_path(p, expected_sha256, "exe", file_path)
-                else {
-                    return;
-                };
-                let custom_client_staging_dir = if crate::is_custom_client() {
-                    let custom_client_staging_dir =
-                        crate::platform::get_custom_client_staging_dir();
-                    if let Err(e) = crate::platform::handle_custom_client_staging_dir_before_update(
-                        &custom_client_staging_dir,
-                    ) {
-                        log::error!(
-                            "Failed to handle custom client staging dir before update: {}",
-                            e
-                        );
-                        update_file.cleanup();
-                        remove_update_file(file_path);
-                        return;
-                    }
-                    Some(custom_client_staging_dir)
-                } else {
-                    // Clean up any residual staging directory from previous custom client
-                    let staging_dir = crate::platform::get_custom_client_staging_dir();
-                    hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                        &staging_dir
-                    ));
-                    None
-                };
-                let update_launched = match crate::platform::launch_privileged_process(
-                    session_id,
-                    &format!("\"{}\" --update", update_path),
-                ) {
-                    Ok(h) => {
-                        if h.is_null() {
-                            log::error!("Failed to update to the new version: {}", version);
-                            false
-                        } else {
-                            log::debug!("New version \"{}\" is launched.", version);
-                            unsafe {
-                                winapi::um::handleapi::CloseHandle(h);
-                            }
-                            true
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to run the new version: {}", e);
-                        false
-                    }
-                };
-                if !update_launched {
-                    if let Some(dir) = custom_client_staging_dir {
-                        hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                            &dir
-                        ));
-                    }
-                    update_file.cleanup();
-                    remove_update_file(file_path);
-                }
-            }
-        } else {
-            log::error!(
-                "Failed to get the current process session id, Error {}",
-                std::io::Error::last_os_error()
-            );
-            remove_update_file(file_path);
-        }
-    } else {
-        // unreachable!()
-        log::error!(
+    let Some(p) = file_path.to_str() else {
+        bail!(
             "Failed to convert the file path to string: {}",
             file_path.display()
         );
+    };
+    let Some(session_id) = crate::platform::get_current_process_session_id() else {
+        bail!(
+            "Failed to get the current process session id, Error {}",
+            std::io::Error::last_os_error()
+        );
+    };
+    if update_msi {
+        let Some((update_file, update_path)) =
+            verified_update_path(p, expected_sha256, "msi", file_path)
+        else {
+            bail!("Refusing to update from invalid msi for {}", version);
+        };
+        let result = crate::platform::update_me_msi(&update_path, expected_sha256, true);
+        update_file.cleanup();
+        match result {
+            Ok(_) => {
+                log::info!("[updater] Update {} launched (msi=true).", version);
+                Ok(())
+            }
+            Err(e) => {
+                bail!(
+                    "Failed to install the new msi version \"{}\": {}",
+                    version,
+                    e
+                );
+            }
+        }
+    } else {
+        let Some((update_file, update_path)) =
+            verified_update_path(p, expected_sha256, "exe", file_path)
+        else {
+            bail!("Refusing to update from invalid exe for {}", version);
+        };
+        let custom_client_staging_dir = if crate::is_custom_client() {
+            let custom_client_staging_dir = crate::platform::get_custom_client_staging_dir();
+            if let Err(e) =
+                crate::platform::handle_custom_client_staging_dir_before_update(
+                    &custom_client_staging_dir,
+                )
+            {
+                update_file.cleanup();
+                bail!(
+                    "Failed to handle custom client staging dir before update: {}",
+                    e
+                );
+            }
+            Some(custom_client_staging_dir)
+        } else {
+            // Clean up any residual staging directory from previous custom client
+            let staging_dir = crate::platform::get_custom_client_staging_dir();
+            hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
+                &staging_dir
+            ));
+            None
+        };
+        let launch_err = match crate::platform::launch_privileged_process(
+            session_id,
+            &format!("\"{}\" --update", update_path),
+        ) {
+            Ok(h) => {
+                if h.is_null() {
+                    Some(format!("Failed to update to the new version: {}", version))
+                } else {
+                    log::info!("[updater] Update {} launched (msi=false).", version);
+                    unsafe {
+                        winapi::um::handleapi::CloseHandle(h);
+                    }
+                    None
+                }
+            }
+            Err(e) => Some(format!("Failed to run the new version: {}", e)),
+        };
+        if let Some(err_msg) = launch_err {
+            if let Some(dir) = custom_client_staging_dir {
+                hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(&dir));
+            }
+            update_file.cleanup();
+            bail!("{}", err_msg);
+        }
+        Ok(())
     }
 }
 
@@ -683,4 +734,30 @@ pub fn check_update_as_root() -> ResultType<bool> {
         );
     }
     result.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_backs_off_longer_on_rate_limit() {
+        let rate_limited = retry_delay_for_error("GitHub API rate limit exceeded (reset=12345)");
+        assert!(rate_limited >= RATE_LIMIT_RETRY_BASE);
+
+        let transient = retry_delay_for_error("HTTP status server error (504 Gateway Timeout)");
+        assert!(transient >= RETRY_INTERVAL);
+        assert!(transient < RATE_LIMIT_RETRY_BASE);
+    }
+
+    #[test]
+    fn next_check_interval_matches_outcome() {
+        assert_eq!(next_check_interval(CheckOutcome::UpToDate), DUR_ONE_DAY);
+        assert_eq!(
+            next_check_interval(CheckOutcome::DeferredActiveSession),
+            SESSION_RETRY_INTERVAL
+        );
+        let launched = next_check_interval(CheckOutcome::UpdateLaunched);
+        assert!(launched >= RETRY_INTERVAL);
+    }
 }
