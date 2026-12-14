@@ -2008,7 +2008,6 @@ mod tests {
 
     #[test]
     fn hospital_relay_request_normalizes_managed_wan_to_lan() {
-        let _guard = hbb_common::config::Config::set_options(Default::default());
         let host: std::net::SocketAddr = "172.16.3.28:21116".parse().unwrap();
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
