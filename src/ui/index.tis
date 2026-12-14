@@ -25,10 +25,11 @@ const disable_change_permanent_password = handler.get_builtin_option("disable-ch
 const disable_change_id = handler.get_builtin_option("disable-change-id") == "Y";
 
 // html min-width, min-height not working on mac, below works for all
+// Sciter applies Windows DPI scaling to these minimum dimensions.
 if (incoming_only) {
-  view.windowMinSize = (scaleIt(incoming_only_width), scaleIt((handler.is_installed() || disable_installation) ? 380 : 470));
+  view.windowMinSize = (incoming_only_width, (handler.is_installed() || disable_installation) ? 300 : 390);
 } else {
-  view.windowMinSize = (scaleIt(640), scaleIt(350));
+  view.windowMinSize = (560, 300);
 }
 
 var app;
@@ -113,8 +114,40 @@ function createNewConnect(id, type) {
         msgbox("custom-error", "Error", "You cannot connect to your own computer");
         return;
     }
-    handler.set_remote_id(id);
-    handler.new_remote(id, type, force_relay);
+    var token = handler.get_local_option("access_token");
+    var user = getLocalUser();
+    if (!token || !user || !user.name) {
+        msgbox("custom-error", "Thông báo", "Vui lòng đăng nhập tài khoản có quyền điều khiển thiết bị!");
+        return;
+    }
+    if (!canControlDevices()) {
+        msgbox("custom-error", "Không có quyền", "Tài khoản của bạn chưa được cấp quyền điều khiển thiết bị khác!");
+        return;
+    }
+    var url = handler.get_api_server();
+    var cleanId = id.replace(/\s/g, "");
+    httpRequest(url + "/api/devices/" + cleanId + "/control-password", #post, {}, function(data) {
+        if (data && (data.error || data.code == 403 || data.code == 401)) {
+            var reason = data.error || data.message || "Bạn chỉ có quyền điều khiển các thiết bị được phân quyền cho tài khoản này!";
+            msgbox("custom-error", "Không có quyền", reason);
+            return;
+        }
+        var pwd = (data && data.data && data.data.password) ? data.data.password : "";
+        handler.set_remote_id(id);
+        handler.new_remote_with_password(id, type, force_relay, pwd);
+    }, function(err, status) {
+        var msg = (err || "") + "";
+        if (!isLocalUserAdmin()) {
+            msgbox("custom-error", "Không có quyền", "Không thể xác minh quyền điều khiển thiết bị này: " + msg);
+            return;
+        }
+        if (msg.indexOf("AccessDenied") >= 0 || msg.indexOf("403") >= 0 || msg.indexOf("PermissionDenied") >= 0) {
+            msgbox("custom-error", "Không có quyền", msg);
+            return;
+        }
+        handler.set_remote_id(id);
+        handler.new_remote(id, type, force_relay);
+    }, getHttpHeaders());
 }
 
 class ShareRdp: Reactor.Component {
@@ -357,18 +390,44 @@ class Enhancements: Reactor.Component {
     }
 }
 
-function getUserName() {
+function getLocalUser() {
     try {
-        return JSON.parse(handler.get_local_option("user_info")).name;
+        return JSON.parse(handler.get_local_option("user_info"));
     } catch(e) {}
-    return '';
+    return null;
+}
+
+function getUserName() {
+    var user = getLocalUser();
+    return (user && user.name) ? user.name : '';
+}
+
+function isLocalUserAdmin() {
+    var user = getLocalUser();
+    var token = handler.get_local_option("access_token");
+    return !!(token && user && user.name && (user.is_admin == true || user.isAdmin == true || user.is_super_admin == true || user.isSuperAdmin == true));
+}
+
+function userHasPermission(perm) {
+    var user = getLocalUser();
+    var token = handler.get_local_option("access_token");
+    if (!token || !user || !user.name) return false;
+    if (isLocalUserAdmin()) return true;
+    var perms = user.permissions;
+    if (!perms || !(perms instanceof Array)) return false;
+    var prefix = perm.split(":")[0] + ":*";
+    for (var p in perms) {
+        if (p == "*" || p == perm || p == prefix) return true;
+    }
+    return false;
+}
+
+function canControlDevices() {
+    return userHasPermission("devices:control");
 }
 
 function requireSettingsAdmin() {
-    try {
-        var user = JSON.parse(handler.get_local_option("user_info"));
-        if (handler.get_local_option("access_token") && user.name && user.is_admin == true) return true;
-    } catch(e) {}
+    if (isLocalUserAdmin()) return true;
     login();
     return false;
 }
@@ -807,6 +866,8 @@ class App: Reactor.Component
 
     function render() {
         var is_can_screen_recording = handler.is_can_screen_recording(false);
+        var show_install_daemon = is_win && !disable_installation && !outgoing_only && !service_stopped &&
+            handler.is_installed() && !handler.is_installed_daemon(false);
         return
             <div .app>
                     <div .left-pane style={incoming_only ? "width:*" : ""}>
@@ -827,11 +888,11 @@ class App: Reactor.Component
                         {!outgoing_only && <DeviceInfo />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && !disable_installation ? <UpdateMe /> : ""}
-                    {is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
+                    {software_update_url && !disable_installation && !show_install_daemon ? <UpdateMe /> : ""}
+                    {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
-                    {!service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false) ? <InstallDaemon /> : ""}
+                    {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
                     {system_error ? <SystemError /> : ""}
                     {!system_error && handler.is_login_wayland() && !handler.current_is_wayland() ? <FixWayland /> : ""}
                     {!system_error && handler.current_is_wayland() ? <ModifyDefaultLogin /> : ""}
@@ -1025,7 +1086,11 @@ class InstallDaemon: Reactor.Component {
     }
 
     event click $(#install-me) {
-        handler.is_installed_daemon(true);
+        if (is_win) {
+            handler.set_option("stop-service", default_option_no);
+        } else {
+            handler.is_installed_daemon(true);
+        }
     }
 }
 
@@ -1612,7 +1677,11 @@ checkConnectStatus();
 
 function set_local_user_info(user) {
     var user_info = {name: user.name};
-    user_info.is_admin = user.is_admin == true || user.isAdmin == true;
+    user_info.is_super_admin = user.is_super_admin == true || user.isSuperAdmin == true;
+    user_info.is_admin = user_info.is_super_admin || user.is_admin == true || user.isAdmin == true;
+    if (user.permissions && (user.permissions instanceof Array)) {
+        user_info.permissions = user.permissions;
+    }
     if (user.display_name) {
         user_info.display_name = user.display_name;
     }

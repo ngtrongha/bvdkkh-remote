@@ -24,12 +24,25 @@ class UserModel {
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
   final RxBool isAdmin = false.obs;
+  final RxBool isSuperAdmin = false.obs;
+  final RxList<String> permissions = <String>[].obs;
   final RxString networkError = ''.obs;
   // True when networkError carries a server-reported error rather than a
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
   bool get isLogin => userName.isNotEmpty;
-  bool get canAccessSettings => isLogin && isAdmin.value;
+  bool hasPermission(String perm) {
+    if (!isLogin) return false;
+    if (isAdmin.value || isSuperAdmin.value) return true;
+    if (permissions.contains('*') || permissions.contains(perm)) return true;
+    final prefix = perm.split(':').first;
+    return permissions.contains('$prefix:*');
+  }
+
+  bool get canControlDevices => hasPermission('devices:control');
+  bool get canViewDevices => hasPermission('devices:view');
+  bool get canReceiveSupportTickets => hasPermission('support:manage');
+  bool get canAccessSettings => isLogin && (isAdmin.value || isSuperAdmin.value);
   String get displayNameOrUserName =>
       displayName.value.trim().isEmpty ? userName.value : displayName.value;
   String get accountLabelWithHandle {
@@ -69,7 +82,7 @@ class UserModel {
     _updateLocalUserInfo();
     if (!isWeb) {
       SupportTicketListener.instance
-          .setAccountSession(token, receiveSupport: isAdmin.value);
+          .setAccountSession(token, receiveSupport: canReceiveSupportTickets);
     }
     final url = await bind.mainGetApiServer();
     final body = {
@@ -112,7 +125,7 @@ class UserModel {
       _parseAndUpdateUser(user);
       if (!isWeb) {
         SupportTicketListener.instance
-            .setAccountSession(token, receiveSupport: user.isAdmin);
+            .setAccountSession(token, receiveSupport: canReceiveSupportTickets);
       }
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
@@ -148,8 +161,19 @@ class UserModel {
       userName.value = (userInfo['name'] ?? '').toString();
       displayName.value = (userInfo['display_name'] ?? '').toString();
       avatar.value = (userInfo['avatar'] ?? '').toString();
-      isAdmin.value =
-          userInfo['is_admin'] == true || userInfo['isAdmin'] == true;
+      isSuperAdmin.value = userInfo['is_super_admin'] == true ||
+          userInfo['isSuperAdmin'] == true;
+      isAdmin.value = isSuperAdmin.value ||
+          userInfo['is_admin'] == true ||
+          userInfo['isAdmin'] == true;
+      final rawPerms = userInfo['permissions'];
+      if (rawPerms is List) {
+        permissions.assignAll(rawPerms
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty));
+      } else {
+        permissions.clear();
+      }
     }
   }
 
@@ -165,13 +189,17 @@ class UserModel {
     displayName.value = '';
     avatar.value = '';
     isAdmin.value = false;
+    isSuperAdmin.value = false;
+    permissions.clear();
   }
 
   _parseAndUpdateUser(UserPayload user) {
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
-    isAdmin.value = user.isAdmin;
+    isSuperAdmin.value = user.isSuperAdmin;
+    isAdmin.value = user.isAdmin || user.isSuperAdmin;
+    permissions.assignAll(user.permissions);
     bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
     if (isWeb) {
       // ugly here, tmp solution
