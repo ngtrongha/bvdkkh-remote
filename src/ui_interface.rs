@@ -107,26 +107,32 @@ pub fn goto_install() {
 pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
     #[cfg(windows)]
     std::thread::spawn(move || {
-        if let Err(err) = crate::platform::windows::install_me(
-            &_options, _path, _silent, _debug
-        ) {
-            log::error!("Failed to install: {err}");
-            use std::os::windows::ffi::OsStrExt;
-            let title: Vec<u16> = std::ffi::OsStr::new("Lỗi cài đặt BVDKKH-Remote")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let msg: Vec<u16> = std::ffi::OsStr::new(&format!("Không thể hoàn tất cài đặt:\n{err}"))
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            unsafe {
-                winapi::um::winuser::MessageBoxW(
-                    std::ptr::null_mut(),
-                    msg.as_ptr(),
-                    title.as_ptr(),
-                    winapi::um::winuser::MB_OK | winapi::um::winuser::MB_ICONERROR,
-                );
+        if let Err(err) = crate::platform::windows::install_me(&_options, _path, _silent, _debug) {
+            log::error!("Failed to install: {err:#}");
+            if !_silent
+                && !err
+                    .downcast_ref::<::windows::core::Error>()
+                    .is_some_and(|err| {
+                        err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                    })
+            {
+                use std::os::windows::ffi::OsStrExt;
+                let title: Vec<u16> = std::ffi::OsStr::new("Lỗi cài đặt BVDKKH-Remote")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let msg: Vec<u16> = std::ffi::OsStr::new(&format!("Không thể hoàn tất cài đặt:\n{err:#}"))
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    winapi::um::winuser::MessageBoxW(
+                        std::ptr::null_mut(),
+                        msg.as_ptr(),
+                        title.as_ptr(),
+                        winapi::um::winuser::MB_OK | winapi::um::winuser::MB_ICONERROR,
+                    );
+                }
             }
             return;
         }
@@ -266,6 +272,10 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    #[cfg(windows)]
+    if key == keys::OPTION_ALLOW_UNICODE_INPUT {
+        crate::keyboard::client::set_unicode_input_enabled(value == "Y");
+    }
     LocalConfig::set_option(key.clone(), value);
 }
 
@@ -430,17 +440,52 @@ pub fn get_sound_inputs() -> Vec<String> {
 
 #[inline]
 pub fn set_options(m: HashMap<String, String>) {
+    hbb_common::allow_err!(try_set_options(m));
+}
+
+pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        *OPTIONS.lock().unwrap() = m.clone();
-        ipc::set_options(m).ok();
+        if !crate::trusted_devices::config::changes_authentication(&m) {
+            *OPTIONS.lock().unwrap() = m.clone();
+            hbb_common::allow_err!(ipc::set_options(m));
+            return Ok(());
+        }
+        ipc::set_options(m.clone())?;
+        *OPTIONS.lock().unwrap() = m;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    Config::set_options(m);
+    crate::trusted_devices::config::set_options(m)?;
+    Ok(())
+}
+
+pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()> {
+    if key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
+        && !matches!(value.as_str(), "" | "1" | "7" | "30" | "90" | "0")
+    {
+        hbb_common::bail!("Invalid trusted-device expiration period");
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut options = ipc::get_options();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut options = Config::get_options();
+    if value.is_empty() {
+        options.remove(&key);
+    } else {
+        options.insert(key, value);
+    }
+    try_set_options(options)
 }
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if key == "2fa"
+        || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
+        || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
+    {
+        hbb_common::allow_err!(set_auth_option(key, value));
+        return;
+    }
     if &key == "stop-service" {
         #[cfg(target_os = "macos")]
         {
@@ -678,7 +723,13 @@ pub fn set_permanent_password_with_result(password: String) -> bool {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        return config::Config::set_permanent_password(&password);
+        return match crate::trusted_devices::config::set_password(&password) {
+            Ok(updated) => updated,
+            Err(error) => {
+                log::error!("Password change rejected: {error}");
+                false
+            }
+        };
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -727,7 +778,9 @@ pub fn is_can_screen_recording(_prompt: bool) -> bool {
 pub fn is_installed_daemon(_prompt: bool) -> bool {
     #[cfg(target_os = "macos")]
     return crate::platform::macos::is_installed_daemon(_prompt);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return crate::platform::windows::is_installed_daemon();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     return true;
 }
 
@@ -1744,31 +1797,6 @@ pub fn set_unlock_pin(pin: String) -> String {
         Ok(_) => String::default(),
         Err(err) => err.to_string(),
     }
-}
-
-#[cfg(feature = "flutter")]
-pub fn get_trusted_devices() -> String {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    return Config::get_trusted_devices_json();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    return ipc::get_trusted_devices();
-}
-
-#[cfg(feature = "flutter")]
-pub fn remove_trusted_devices(json: &str) {
-    let hwids = serde_json::from_str::<Vec<Bytes>>(json).unwrap_or_default();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    Config::remove_trusted_devices(&hwids);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    ipc::remove_trusted_devices(hwids);
-}
-
-#[cfg(feature = "flutter")]
-pub fn clear_trusted_devices() {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    Config::clear_trusted_devices();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    ipc::clear_trusted_devices();
 }
 
 #[cfg(feature = "flutter")]
