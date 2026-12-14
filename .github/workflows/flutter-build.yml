@@ -172,7 +172,7 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_WINDOWS_VERSION }}
@@ -559,7 +559,7 @@ jobs:
           curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/master/bin.win/x32/sciter.dll
           echo "output_folder=./Release" >> $GITHUB_OUTPUT
           curl -LJ -o ./usbmmidd_v2.zip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
-          unzip usbmmidd_v2.zip
+          powershell.exe -NoProfile -Command "Expand-Archive -Path ./usbmmidd_v2.zip -DestinationPath . -Force"
           # Do not remove x64 files, because the user may run the 32bit version on a 64bit system.
           # Do not remove ./usbmmidd_v2/deviceinstaller64.exe, as x86 exe cannot install and uninstall drivers when running on x64,
           # we need the x64 exe to install and uninstall the driver.
@@ -656,7 +656,7 @@ jobs:
           submodules: recursive
 
       - name: Install flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_IOS_VERSION }}
@@ -845,7 +845,7 @@ jobs:
           nasm --version
 
       - name: Install flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -1138,7 +1138,7 @@ jobs:
           submodules: recursive
 
       - name: Install flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
@@ -1149,6 +1149,17 @@ jobs:
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-${{ matrix.job.target }}-${{ hashFiles('flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/android/settings.gradle', 'flutter/android/build.gradle', 'flutter/android/app/build.gradle', 'flutter/pubspec.lock') }}
+          restore-keys: |
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-${{ matrix.job.target }}-
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-
 
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: setup-ndk
@@ -1261,12 +1272,64 @@ jobs:
           name: librustdesk.so.${{ matrix.job.target }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def googleMavenMirror = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+                  google()
+                  gradlePluginPortal()
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+              }
+          }
+
+          gradle.beforeProject { proj ->
+              proj.buildscript.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+              }
+          }
+          EOF
+
       - name: Build rustdesk
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          run_flutter_apk_build() {
+            local attempt=1
+            local max_attempts=3
+            local delay=25
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "flutter build apk failed after $attempt attempts"
+                return 1
+              fi
+              echo "flutter build apk failed (attempt $attempt/$max_attempts); retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
@@ -1283,7 +1346,7 @@ jobs:
               rm -rf ./target
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi --android-skip-build-dependency-validation
+              run_flutter_apk_build flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi --android-skip-build-dependency-validation
               mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             armv7-linux-androideabi)
@@ -1293,7 +1356,7 @@ jobs:
               rm -rf ./target
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi --android-skip-build-dependency-validation
+              run_flutter_apk_build flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi --android-skip-build-dependency-validation
               mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             x86_64-linux-android)
@@ -1303,7 +1366,7 @@ jobs:
               rm -rf ./target
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi --android-skip-build-dependency-validation
+              run_flutter_apk_build flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi --android-skip-build-dependency-validation
               mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             i686-linux-android)
@@ -1313,7 +1376,7 @@ jobs:
               rm -rf ./target
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi --android-skip-build-dependency-validation
+              run_flutter_apk_build flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi --android-skip-build-dependency-validation
               mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
           esac
@@ -1453,7 +1516,7 @@ jobs:
           submodules: recursive
 
       - name: Install flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
@@ -1464,6 +1527,17 @@ jobs:
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-${{ matrix.job.target }}-${{ hashFiles('flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/android/settings.gradle', 'flutter/android/build.gradle', 'flutter/android/app/build.gradle', 'flutter/pubspec.lock') }}
+          restore-keys: |
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-${{ matrix.job.target }}-
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-
 
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: setup-ndk
@@ -1508,12 +1582,75 @@ jobs:
           name: librustdesk.so.i686-linux-android
           path: ./flutter/android/app/src/main/jniLibs/x86
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-universal-${{ hashFiles('flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/android/settings.gradle', 'flutter/android/build.gradle', 'flutter/android/app/build.gradle', 'flutter/pubspec.lock') }}
+          restore-keys: |
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-universal-
+            gradle-android-${{ env.ANDROID_FLUTTER_VERSION }}-
+
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def googleMavenMirror = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+                  google()
+                  gradlePluginPortal()
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+              }
+          }
+
+          gradle.beforeProject { proj ->
+              proj.buildscript.repositories {
+                  maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = googleMavenMirror
+                  }
+              }
+          }
+          EOF
+
       - name: Build rustdesk
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          run_flutter_apk_build() {
+            local attempt=1
+            local max_attempts=3
+            local delay=25
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "flutter build apk failed after $attempt attempts"
+                return 1
+              fi
+              echo "flutter build apk failed (attempt $attempt/$max_attempts); retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
@@ -1532,7 +1669,7 @@ jobs:
           pushd flutter
           flutter pub get
           find ~/.pub-cache/ -name "UniLinksPlugin.java" -exec perl -i -0777 -pe 's/public static void registerWith\(.*?\n    \}/\/* registerWith removed *\//s' {} + || true
-          flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }} --android-skip-build-dependency-validation
+          run_flutter_apk_build flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }} --android-skip-build-dependency-validation
           popd
           mkdir -p signed-apk
           mv ./flutter/build/app/outputs/flutter-apk/app-${{ env.reltype }}.apk signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
@@ -2622,7 +2759,7 @@ jobs:
           sudo apt-get install -y wget npm
 
       - name: Install flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
