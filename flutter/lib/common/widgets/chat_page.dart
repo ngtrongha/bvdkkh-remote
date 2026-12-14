@@ -141,12 +141,14 @@ class ChatPage extends StatelessWidget implements PageShape {
                           ),
                         ),
                       ),
-                      sendButtonBuilder: defaultSendButton(
+                      sendButtonBuilder: (send) => defaultSendButton(
                         padding:
                             const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
                         color: MyTheme.accent,
                         icon: Icons.send_rounded,
-                      ),
+                      )(chatModel.isConnManager
+                          ? () => chatModel.checkSend(send)
+                          : send),
                     ),
                     messageOptions: MessageOptions(
                       showOtherUsersAvatar: false,

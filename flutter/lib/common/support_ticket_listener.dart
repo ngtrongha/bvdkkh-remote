@@ -18,6 +18,7 @@ import 'support_ticket_client_state.dart';
 import 'notification_feed_cursor.dart';
 import 'support_ticket_mobile_notifications.dart';
 import '../models/platform_model.dart';
+import '../native/win32.dart';
 import '../utils/http_service.dart' as http;
 
 class SupportTicket {
@@ -191,7 +192,7 @@ class SupportTicketListener {
         if ([401, 403, 406].contains(response.statusCode)) {
           if (support) {
             adminNotificationError.value =
-                'Phiên hoặc quyền admin không còn hợp lệ. Vui lòng đăng nhập lại.';
+                'Phiên hoặc quyền nhận hỗ trợ không còn hợp lệ. Vui lòng đăng nhập lại.';
           }
           return;
         }
@@ -243,6 +244,7 @@ class SupportTicketListener {
       title: 'Bạn được giao công việc',
       body: assignment['title'] as String,
       assignment: true,
+      requiredOnWindows: true,
     );
   }
 
@@ -257,6 +259,7 @@ class SupportTicketListener {
       title: '[BVĐKKH] Yêu cầu hỗ trợ IT: $displayName',
       body:
           '${ticket.categoryDisplay}: ${ticket.description}\nID: ${ticket.deviceId}',
+      requiredOnWindows: true,
     );
 
     if (isWindows || isAndroid || isIOS) return;
@@ -436,8 +439,30 @@ class SupportTicketListener {
     required String title,
     required String body,
     bool assignment = false,
+    bool requiredOnWindows = false,
   }) async {
     if (Platform.isWindows) {
+      if (requiredOnWindows) {
+        try {
+          final theme = MyTheme.currentThemeMode();
+          const senderPrefix = '[BVĐKKH] ';
+          await showWindowsDesktopNotification(
+            title.startsWith(senderPrefix)
+                ? title.substring(senderPrefix.length)
+                : title,
+            body,
+            sound: mainGetBoolOptionSync(kOptionEnableSupportTicketSound),
+            dark: theme == ThemeMode.dark ||
+                (theme == ThemeMode.system &&
+                    WidgetsBinding.instance.platformDispatcher
+                            .platformBrightness ==
+                        Brightness.dark),
+          );
+        } catch (e) {
+          debugPrint('[SupportTicketListener] Desktop notification failed: $e');
+        }
+        return;
+      }
       await _showWindowsToast(title: title, body: body);
     } else if (isAndroid || isIOS) {
       try {

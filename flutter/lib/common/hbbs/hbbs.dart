@@ -32,6 +32,8 @@ class UserPayload {
   String? verifier;
   UserStatus status;
   bool isAdmin = false;
+  bool isSuperAdmin = false;
+  List<String> permissions = [];
 
   UserPayload.fromJson(Map<String, dynamic> json)
       : name = json['name'] ?? '',
@@ -45,7 +47,18 @@ class UserPayload {
             : json['status'] == -1
                 ? UserStatus.kUnverified
                 : UserStatus.kNormal,
-        isAdmin = json['is_admin'] == true;
+        isSuperAdmin = json['is_super_admin'] == true ||
+            json['isSuperAdmin'] == true,
+        isAdmin = json['is_super_admin'] == true ||
+            json['isSuperAdmin'] == true ||
+            json['is_admin'] == true ||
+            json['isAdmin'] == true,
+        permissions = (json['permissions'] is List)
+            ? (json['permissions'] as List)
+                .map((e) => e.toString().trim())
+                .where((e) => e.isNotEmpty)
+                .toList()
+            : [];
 
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> map = {
@@ -58,6 +71,8 @@ class UserPayload {
               ? -1
               : 1,
       'is_admin': isAdmin,
+      'is_super_admin': isSuperAdmin,
+      'permissions': permissions,
     };
     return map;
   }
