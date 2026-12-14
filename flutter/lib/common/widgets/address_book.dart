@@ -1,4 +1,9 @@
-﻿import 'dart:math';
+﻿// Copyright (c) 2026 Nguyễn Trọng Hà. All rights reserved.
+// Project: BVĐKKH - Remote
+// Author: Nguyễn Trọng Hà
+
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:dropdown_button2/dropdown_button2.dart';
@@ -13,8 +18,10 @@ import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher_string.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
+import '../../utils/api_endpoint_selector.dart';
 import 'package:get/get.dart';
 import 'package:flex_color_picker/flex_color_picker.dart';
 
@@ -420,6 +427,66 @@ class _AddressBookState extends State<AddressBook> {
     );
   }
 
+  Future<void> _openWebAdmin() async {
+    final url = await bind.mainGetApiServer();
+    final api = Uri.tryParse(url);
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (!isWeb &&
+        api != null &&
+        api.hasAuthority &&
+        api.userInfo.isEmpty &&
+        (api.path.isEmpty || api.path == '/') &&
+        !api.hasQuery &&
+        !api.hasFragment &&
+        token.isNotEmpty) {
+      final secureApi = isHospitalApi(api) ? Uri.parse(publicApiOrigin) : api;
+      if (secureApi.scheme == 'https') {
+        final client = http.Client();
+        try {
+          // Keep this request on HTTPS even when the usual API selector prefers LAN.
+          final target = await _requestWebAdminLogin(client, secureApi, token)
+              .timeout(const Duration(seconds: 5));
+          if (target != null &&
+              bind.mainGetLocalOption(key: 'access_token') == token &&
+              await launchUrlString(target.toString(),
+                  mode: LaunchMode.externalApplication)) {
+            return;
+          }
+        } on Exception {
+          // An older or unreachable server still opens through the usual link.
+        } finally {
+          client.close();
+        }
+      }
+    }
+    if (await canLaunchUrlString(url)) {
+      await launchUrlString(url);
+    }
+  }
+
+  Future<Uri?> _requestWebAdminLogin(
+      http.Client client, Uri api, String token) async {
+    final endpoint = api.resolve('/api/webadmin-ticket');
+    // Older servers log unknown routes, so probe without credentials first.
+    final probe = await client.send(
+        http.Request('HEAD', endpoint)..followRedirects = false);
+    await probe.stream.drain<void>();
+    if (probe.statusCode != 204 || probe.headers['x-webadmin-handoff'] != '1') {
+      return null;
+    }
+    final request = http.Request('POST', endpoint)
+      ..followRedirects = false
+      ..headers['Authorization'] = 'Bearer $token';
+    final response = await client.send(request).then(http.Response.fromStream);
+    if (response.statusCode != 200) return null;
+    final data = jsonDecode(response.body);
+    final ticket = data is Map ? data['ticket'] : null;
+    if (ticket is! String || !RegExp(r'^[a-zA-Z0-9_-]{43}$').hasMatch(ticket)) {
+      return null;
+    }
+    return api.resolve('/client-login').replace(fragment: ticket);
+  }
+
   void _showMenu(RelativeRect pos) {
     final canWrite = gFFI.abModel.current.canWrite();
     final items = [
@@ -433,12 +500,7 @@ class _AddressBookState extends State<AddressBook> {
       if (!gFFI.abModel.legacyMode.value && canWrite)
         MenuEntryDivider<String>(),
       if (!gFFI.abModel.legacyMode.value && canWrite)
-        getEntry(translate("ab_web_console_tip"), () async {
-          final url = await bind.mainGetApiServer();
-          if (await canLaunchUrlString(url)) {
-            launchUrlString(url);
-          }
-        }),
+        getEntry(translate("ab_web_console_tip"), _openWebAdmin),
     ];
 
     mod_menu.showMenu(

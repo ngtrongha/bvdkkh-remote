@@ -1694,7 +1694,12 @@ fn update_hospital_wallpaper_on_startup() {
     }
 }
 
-fn set_hospital_wallpaper_lock(root: &RegKey, enabled: bool, image: &Path) -> io::Result<()> {
+fn set_hospital_wallpaper_lock(
+    root: &RegKey,
+    enabled: bool,
+    image: &Path,
+    legacy_dir: &Path,
+) -> io::Result<()> {
     let system_path = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
     let active_path = r"Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop";
     if enabled {
@@ -1704,45 +1709,52 @@ fn set_hospital_wallpaper_lock(root: &RegKey, enabled: bool, image: &Path) -> io
         root.create_subkey(active_path)?
             .0
             .set_value("NoChangingWallPaper", &1u32)?;
-    } else {
-        let system = match root.open_subkey_with_flags(system_path, KEY_READ | KEY_WRITE) {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        return Ok(());
+    }
+
+    let system = match root.open_subkey_with_flags(system_path, KEY_READ | KEY_WRITE) {
+        Ok(key) => Some(key),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(system) = &system {
+        match system.get_value::<String, _>("Wallpaper") {
+            Ok(wallpaper) => {
+                let wallpaper = wallpaper.replace('/', "\\");
+                let owned = [
+                    image.with_extension("jpg"),
+                    image.with_extension("bmp"),
+                    legacy_dir.join("wallpaper.jpg"),
+                    legacy_dir.join("wallpaper.bmp"),
+                ]
+                .iter()
+                .any(|path| wallpaper.eq_ignore_ascii_case(&path.to_string_lossy()));
+                if !owned {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
-        };
-        let wallpaper: String = match system.get_value("Wallpaper") {
-            Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let owned = [image.with_extension("jpg"), image.with_extension("bmp")]
-            .iter()
-            .any(|path| {
-                wallpaper
-                    .replace('/', "\\")
-                    .eq_ignore_ascii_case(&path.to_string_lossy())
-            });
-        if !owned {
-            return Ok(());
         }
-        // Leave unrelated/domain policies and the current desktop image untouched.
-        for name in ["Wallpaper", "WallpaperStyle", "TileWallpaper"] {
-            if let Err(error) = system.delete_value(name) {
+    }
+    match root.open_subkey_with_flags(active_path, KEY_WRITE) {
+        Ok(active) => {
+            if let Err(error) = active.delete_value("NoChangingWallPaper") {
                 if error.kind() != io::ErrorKind::NotFound {
                     return Err(error);
                 }
             }
         }
-        match root.open_subkey_with_flags(active_path, KEY_WRITE) {
-            Ok(active) => {
-                if let Err(error) = active.delete_value("NoChangingWallPaper") {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        return Err(error);
-                    }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(system) = system {
+        for name in ["WallpaperStyle", "TileWallpaper", "Wallpaper"] {
+            if let Err(error) = system.delete_value(name) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -1750,28 +1762,38 @@ fn set_hospital_wallpaper_lock(root: &RegKey, enabled: bool, image: &Path) -> io
 
 pub fn sync_hospital_wallpaper_lock_if_changed(previous: bool) {
     if previous != Config::get_bool_option(base::config::keys::OPTION_ENABLE_WALLPAPER_LOCK) {
-        std::thread::spawn(sync_hospital_wallpaper_lock);
+        // Apply the policy before the IPC option update is acknowledged.
+        sync_hospital_wallpaper_lock();
     }
 }
 
 pub fn sync_hospital_wallpaper_lock() {
     let enabled = Config::get_bool_option(base::config::keys::OPTION_ENABLE_WALLPAPER_LOCK);
     let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-    let dir = PathBuf::from(program_data).join("BVDKKH-Remote").join("wallpaper");
-    let image = if is_win_10_or_greater() || !dir.join("wallpaper.bmp").exists() {
-        dir.join("wallpaper.jpg")
-    } else {
-        dir.join("wallpaper.bmp")
+    let program_data = PathBuf::from(program_data);
+    let legacy_dir = program_data.join("BVDKH");
+    let dir = program_data.join("BVDKKH-Remote").join("wallpaper");
+    let cached_image = |dir: &Path| {
+        let bmp = dir.join("wallpaper.bmp");
+        if is_win_10_or_greater() || !bmp.exists() {
+            dir.join("wallpaper.jpg")
+        } else {
+            bmp
+        }
     };
+    let mut image = cached_image(&dir);
     if enabled && !image.exists() {
-        log::warn!("Cannot lock hospital wallpaper: cached image is missing");
-        return;
+        image = cached_image(&legacy_dir);
+        if !image.exists() {
+            log::warn!("Cannot lock hospital wallpaper: cached image is missing");
+            return;
+        }
     }
     for (name, root) in [
         ("HKCU", RegKey::predef(HKEY_CURRENT_USER)),
         ("HKLM", RegKey::predef(HKEY_LOCAL_MACHINE)),
     ] {
-        if let Err(error) = set_hospital_wallpaper_lock(&root, enabled, &image) {
+        if let Err(error) = set_hospital_wallpaper_lock(&root, enabled, &image, &legacy_dir) {
             log::warn!("Cannot update hospital wallpaper lock for {name}: {error}");
         }
     }
@@ -1783,15 +1805,15 @@ pub fn sync_hospital_wallpaper_lock() {
     {
         match users.open_subkey_with_flags(&name, KEY_READ | KEY_WRITE) {
             Ok(root) => {
-                if let Err(error) = set_hospital_wallpaper_lock(&root, enabled, &image) {
+                if let Err(error) = set_hospital_wallpaper_lock(&root, enabled, &image, &legacy_dir) {
                     log::warn!("Cannot update hospital wallpaper lock for {name}: {error}");
                 }
             }
             Err(error) => log::warn!("Cannot open wallpaper policy for {name}: {error}"),
         }
     }
-    let policy: Vec<u16> = "Policy".encode_utf16().chain(Some(0)).collect();
-    unsafe {
+    std::thread::spawn(|| unsafe {
+        let policy = wide_string("Policy");
         SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
@@ -1801,7 +1823,7 @@ pub fn sync_hospital_wallpaper_lock() {
             1000,
             null_mut(),
         );
-    }
+    });
 }
 
 #[cfg(test)]
@@ -1817,13 +1839,20 @@ mod wallpaper_lock_tests {
         );
         let root = hkcu.create_subkey(&test_path).unwrap().0;
         let image = Path::new(r"C:\ProgramData\BVDKKH-Remote\wallpaper\wallpaper.jpg");
+        let legacy_dir = Path::new(r"C:\ProgramData\BVDKH");
         let desktop = root.create_subkey(r"Control Panel\Desktop").unwrap().0;
         desktop.set_value("Wallpaper", &"current.jpg").unwrap();
 
-        set_hospital_wallpaper_lock(&root, true, image).unwrap();
+        set_hospital_wallpaper_lock(&root, true, image, legacy_dir).unwrap();
         let system = root
             .open_subkey_with_flags(
                 r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+                KEY_READ | KEY_WRITE,
+            )
+            .unwrap();
+        let active = root
+            .open_subkey_with_flags(
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop",
                 KEY_READ | KEY_WRITE,
             )
             .unwrap();
@@ -1831,17 +1860,38 @@ mod wallpaper_lock_tests {
             system.get_value::<String, _>("Wallpaper").unwrap(),
             image.to_string_lossy()
         );
-        set_hospital_wallpaper_lock(&root, false, image).unwrap();
-        assert_eq!(
-            system.get_value::<String, _>("Wallpaper").unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert_eq!(active.get_value::<u32, _>("NoChangingWallPaper").unwrap(), 1);
+
+        for wallpaper in [
+            image.to_str(),
+            Some(r"C:\ProgramData\BVDKH\wallpaper.bmp"),
+            None,
+        ] {
+            active.set_value("NoChangingWallPaper", &1u32).unwrap();
+            if let Some(wallpaper) = wallpaper {
+                system.set_value("Wallpaper", &wallpaper).unwrap();
+            }
+            set_hospital_wallpaper_lock(&root, false, image, legacy_dir).unwrap();
+            assert_eq!(
+                system.get_value::<String, _>("Wallpaper").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                active.get_value::<u32, _>("NoChangingWallPaper").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
         assert_eq!(desktop.get_value::<String, _>("Wallpaper").unwrap(), "current.jpg");
 
-        set_hospital_wallpaper_lock(&root, true, image).unwrap();
         system.set_value("Wallpaper", &r"C:\Company\policy.jpg").unwrap();
-        set_hospital_wallpaper_lock(&root, false, image).unwrap();
-        assert_eq!(system.get_value::<String, _>("Wallpaper").unwrap(), r"C:\Company\policy.jpg");
+        active.set_value("NoChangingWallPaper", &1u32).unwrap();
+        set_hospital_wallpaper_lock(&root, false, image, legacy_dir).unwrap();
+        assert_eq!(
+            system.get_value::<String, _>("Wallpaper").unwrap(),
+            r"C:\Company\policy.jpg"
+        );
+        assert_eq!(active.get_value::<u32, _>("NoChangingWallPaper").unwrap(), 1);
+        drop(active);
         drop(system);
         drop(desktop);
         drop(root);
@@ -2032,11 +2082,6 @@ try {
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 
-    $clearX = [Math]::Max(0, [int]($PosX - 15))
-    $clearY = [Math]::Max(0, [int]($PosY - 46))
-    $clearW = [int]($MaxWidth + 30)
-    $g.FillRectangle([System.Drawing.Brushes]::White, $clearX, $clearY, $clearW, 44)
-
     $textColor = [System.Drawing.Color]::FromArgb(41, 106, 204)
     try {
         $textColor = [System.Drawing.ColorTranslator]::FromHtml($TextColorHex)
@@ -2054,6 +2099,15 @@ try {
 
     $curFontSize = $FontSize
     $size = $g.MeasureString($ComputerName, $font)
+    # Zero selects automatic width for this computer's actual name.
+    if ($MaxWidth -le 0) {
+        $MaxWidth = [Math]::Min($size.Width, [Math]::Max(1, $bmp.Width - $PosX))
+    }
+    $clearX = [Math]::Max(0, [int]($PosX - 15))
+    $clearY = [Math]::Max(0, [int]($PosY - 46))
+    $clearW = [int]($MaxWidth + 30)
+    $g.FillRectangle([System.Drawing.Brushes]::White, $clearX, $clearY, $clearW, 44)
+
 
     while ($size.Width -gt $MaxWidth -and $curFontSize -gt 11.0) {
         $curFontSize -= 1.0

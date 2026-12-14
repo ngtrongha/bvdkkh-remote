@@ -3,7 +3,7 @@
 // Author: Nguyễn Trọng Hà
 // Description: Trình cài đặt tự động (GUI + Silent Bootstrapper) cho BVDKKH-Remote
 //              Tự động nhận diện Windows (Win7/8 vs Win10/11, x64/x86/ARM64),
-//              ưu tiên lấy file cài từ máy chủ nội bộ LAN (\\172.16.2.9\chuongtrinhtest\_RushDesk),
+//              ưu tiên lấy file cài từ máy chủ nội bộ LAN (\\172.16.2.9\chuongtrinhtest\_Rustdesk),
 //              tự động xác thực tài khoản chia sẻ nếu cần, và tự động dự phòng tải từ GitHub Releases.
 
 using System;
@@ -26,11 +26,11 @@ namespace BVDKKH.Remote.AutoInstaller
 {
     static class Program
     {
-        private const string LAN_HOST = "connect.bvkhanhhoa.cloud";
+        private const string LAN_HOST = "172.16.3.28";
         private const string LAN_API = "http://" + LAN_HOST + ":21114";
 
         // 1. Cấu hình máy chủ chia sẻ nội bộ mạng LAN bệnh viện
-        public const string DEFAULT_LAN_SHARE = @"\\172.16.2.9\chuongtrinhtest\_RushDesk";
+        public const string DEFAULT_LAN_SHARE = @"\\172.16.2.9\chuongtrinhtest\_Rustdesk";
         public static string LanSharePath = DEFAULT_LAN_SHARE;
         public static string LanShareUsername = "tiepdon"; // Tài khoản chia sẻ nội bộ BVĐKKH
         public static string LanSharePassword = "tiepdon";
@@ -168,37 +168,24 @@ namespace BVDKKH.Remote.AutoInstaller
                 Console.WriteLine("Hệ điều hành: " + info.OsName + " (" + info.Arch + ")");
                 Console.WriteLine("Đường dẫn share LAN mặc định: " + LanSharePath);
 
-                string localFile = ResolveLocalInstallerFile(info);
-                string lanFile = null;
-
-                if (!string.IsNullOrEmpty(localFile))
+                bool fromLan;
+                string sourceFile = ResolveOfflineInstallerFile(info, out fromLan);
+                if (sourceFile != null)
                 {
-                    Console.WriteLine("Trạng thái nguồn: TÌM THẤY GÓI CÀI ĐẶT CỤC BỘ / OFFLINE");
-                    Console.WriteLine("Tập tin cài đặt:  " + Path.GetFileName(localFile));
-                    Console.WriteLine("Đường dẫn tập tin:" + localFile);
+                    Console.WriteLine(fromLan
+                        ? "Trạng thái nguồn: KẾT NỐI MÁY CHỦ NỘI BỘ LAN THÀNH CÔNG"
+                        : "Trạng thái nguồn: TÌM THẤY GÓI CÀI ĐẶT CỤC BỘ / OFFLINE");
+                    Console.WriteLine("Tập tin cài đặt:  " + Path.GetFileName(sourceFile));
+                    Console.WriteLine("Đường dẫn tập tin:" + sourceFile);
                 }
-                else if (ConnectLanShare(LanSharePath, LanShareUsername, LanSharePassword))
+                else
                 {
-                    lanFile = ResolveLanInstallerFile(info, LanSharePath);
-                }
-
-                if (string.IsNullOrEmpty(localFile))
-                {
-                    if (!string.IsNullOrEmpty(lanFile))
-                    {
-                        Console.WriteLine("Trạng thái nguồn: KẾT NỐI MÁY CHỦ NỘI BỘ LAN THÀNH CÔNG");
-                        Console.WriteLine("Tập tin cài đặt:  " + Path.GetFileName(lanFile));
-                        Console.WriteLine("Đường dẫn tập tin:" + lanFile);
-                    }
-                    else
-                    {
-                        Console.WriteLine("Trạng thái nguồn: Không tìm thấy gói LAN/cục bộ, chuyển dự phòng GitHub");
-                        var rel = FetchLatestRelease();
-                        var asset = ResolveMatchingAsset(info, rel);
-                        Console.WriteLine("Phiên bản GitHub: " + rel.TagName);
-                        Console.WriteLine("Gói tải:         " + asset.Key);
-                        Console.WriteLine("Link:            " + asset.Value);
-                    }
+                    Console.WriteLine("Trạng thái nguồn: Không tìm thấy gói LAN/cục bộ, chuyển dự phòng GitHub");
+                    var rel = FetchLatestRelease();
+                    var asset = ResolveMatchingAsset(info, rel);
+                    Console.WriteLine("Phiên bản GitHub: " + rel.TagName);
+                    Console.WriteLine("Gói tải:         " + asset.Key);
+                    Console.WriteLine("Link:            " + asset.Value);
                 }
                 return 0;
             }
@@ -313,13 +300,13 @@ namespace BVDKKH.Remote.AutoInstaller
             }
             catch { }
 
-            if (string.IsNullOrEmpty(remotePath)) return false;
+            if (string.IsNullOrEmpty(remotePath) || !remotePath.StartsWith(@"\\", StringComparison.Ordinal)) return false;
 
             try
             {
                 var nr = new NETRESOURCE
                 {
-                    lpRemoteName = remotePath
+                    lpRemoteName = Path.GetPathRoot(remotePath).TrimEnd('\\')
                 };
                 string u = string.IsNullOrEmpty(username) ? null : username;
                 string p = string.IsNullOrEmpty(password) ? null : password;
@@ -465,9 +452,13 @@ namespace BVDKKH.Remote.AutoInstaller
             return null;
         }
 
-        public static string ResolveLanInstallerFile(DeviceInfo info, string sharePath)
+        public static string ResolveOfflineInstallerFile(DeviceInfo info, out bool fromLan)
         {
-            return ResolveCandidateInstallerFile(info, sharePath);
+            string lanFile = ConnectLanShare(LanSharePath, LanShareUsername, LanSharePassword)
+                ? ResolveCandidateInstallerFile(info, LanSharePath)
+                : null;
+            fromLan = lanFile != null;
+            return lanFile ?? ResolveLocalInstallerFile(info);
         }
 
         public static Version ExtractVersion(string fileName)
@@ -676,26 +667,15 @@ namespace BVDKKH.Remote.AutoInstaller
 
             try
             {
-                // 1. Thử lấy từ thư mục cục bộ hoặc máy chủ chia sẻ nội bộ mạng LAN trước
-                string localFile = ResolveLocalInstallerFile(info);
-                string lanFile = null;
-
-                if (string.IsNullOrEmpty(localFile) && ConnectLanShare(LanSharePath, LanShareUsername, LanSharePassword))
+                bool fromLan;
+                string sourceFile = ResolveOfflineInstallerFile(info, out fromLan);
+                if (sourceFile != null)
                 {
-                    lanFile = ResolveLanInstallerFile(info, LanSharePath);
-                }
-
-                if (!string.IsNullOrEmpty(localFile) && File.Exists(localFile))
-                {
-                    string fileName = Path.GetFileName(localFile);
-                    tempPath = Path.Combine(Path.GetTempPath(), fileName);
-                    File.Copy(localFile, tempPath, true);
-                }
-                else if (!string.IsNullOrEmpty(lanFile) && File.Exists(lanFile))
-                {
-                    string fileName = Path.GetFileName(lanFile);
-                    tempPath = Path.Combine(Path.GetTempPath(), fileName);
-                    CopyFileWithProgress(lanFile, tempPath, null);
+                    tempPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(sourceFile));
+                    if (fromLan)
+                        CopyFileWithProgress(sourceFile, tempPath, null);
+                    else
+                        File.Copy(sourceFile, tempPath, true);
                 }
                 else
                 {
@@ -741,6 +721,8 @@ namespace BVDKKH.Remote.AutoInstaller
 
                 if (logMessage != null) logMessage("Đang dừng dịch vụ và đóng các tiến trình cũ...");
                 KillRunningInstancesAndServices(logMessage);
+                if (logMessage != null) logMessage("Đang bảo toàn ID thiết bị trước khi nâng cấp...");
+                DeviceIdentity.Preserve(DeviceIdentity.ConfigRoots());
 
                 // 1. Thử gọi bộ cài chính trước để unpack
                 if (logMessage != null) logMessage("Đang trích xuất gói cài đặt mới...");
@@ -839,6 +821,7 @@ namespace BVDKKH.Remote.AutoInstaller
                 // 5.5. Tự động cấu hình toàn diện Windows Firewall (vượt tường lửa, mở cổng TCP/UDP, edge traversal)
                 if (logMessage != null) logMessage("Đang cấu hình Windows Firewall cho phép kết nối từ xa...");
                 ConfigureFirewallRules(targetDir, mainExe);
+                ConfigureWakeOnLan(logMessage);
 
                 // 6. Tạo Shortcut Desktop & Phím tắt
                 CreateShortcuts(mainExe);
@@ -872,6 +855,8 @@ namespace BVDKKH.Remote.AutoInstaller
                 if (logMessage != null) logMessage("Đang đồng bộ mật khẩu và thiết lập bảo mật...");
                 PostInstallConfigureAndSync(logMessage);
 
+                InstalledServices.VerifySingleService(mainExe);
+                if (logMessage != null) logMessage("Đã xác nhận chỉ còn một dịch vụ BVDKKH-Remote đang chạy.");
                 return true;
             }
             catch (Exception ex)
@@ -1174,13 +1159,6 @@ namespace BVDKKH.Remote.AutoInstaller
                 string lnkPath = Path.Combine(publicDesktop, "BVDKKH-Remote.lnk");
                 CreateLnk(mainExe, lnkPath, "BVDKKH-Remote");
 
-                // Tạo thêm trực tiếp trên Desktop người dùng hiện tại để đảm bảo hiển thị tức thì
-                string userDesktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-                if (!string.IsNullOrEmpty(userDesktop) && !userDesktop.Equals(publicDesktop, StringComparison.OrdinalIgnoreCase))
-                {
-                    CreateLnk(mainExe, Path.Combine(userDesktop, "BVDKKH-Remote.lnk"), "BVDKKH-Remote");
-                }
-
                 string startMenu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "BVDKKH-Remote");
                 if (!Directory.Exists(startMenu)) Directory.CreateDirectory(startMenu);
                 CreateLnk(mainExe, Path.Combine(startMenu, "BVDKKH-Remote.lnk"), "BVDKKH-Remote");
@@ -1306,15 +1284,10 @@ namespace BVDKKH.Remote.AutoInstaller
 
         public static void KillRunningInstancesAndServices(Action<string> logMessage)
         {
+            InstalledServices.Cleanup();
             try
             {
                 if (logMessage != null) logMessage("Đang dừng dịch vụ và giải phóng tiến trình cũ...");
-                string[] svcs = new string[] { "BVDKKH-Remote", "BVĐKKH - Remote", "BVDKKH - Remote", "rustdesk", "RustDesk Service" };
-                foreach (var s in svcs)
-                {
-                    RunCli("sc.exe", "stop \"" + s + "\"");
-                }
-
                 string[] procs = new string[] { "BVDKKH-Remote", "BVĐKKH - Remote", "BVDKKH - Remote", "rustdesk", "rustdesk-x64", "rustdesk-x86", "RuntimeBroker_rustdesk", "BaoSuCoIT" };
                 foreach (var p in procs)
                 {
@@ -1474,6 +1447,49 @@ namespace BVDKKH.Remote.AutoInstaller
                 catch { }
             }
             return null;
+        }
+
+        private static void ConfigureWakeOnLan(Action<string> logMessage)
+        {
+            string scriptPath = Path.Combine(Path.GetTempPath(), "bvdkkh-wol-" + Guid.NewGuid().ToString("N") + ".ps1");
+            string outputPath = scriptPath + ".log";
+            try
+            {
+                if (logMessage != null) logMessage("Đang bật Wake-on-LAN cho card mạng...");
+                using (var resource = typeof(Program).Assembly.GetManifestResourceStream("EnableWakeOnLan.ps1"))
+                using (var reader = new StreamReader(resource, Encoding.UTF8))
+                    File.WriteAllText(scriptPath, reader.ReadToEnd(), Encoding.UTF8);
+                var psi = new ProcessStartInfo
+                {
+                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
+                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + scriptPath + "\" -LogPath \"" + outputPath + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var process = Process.Start(psi))
+                {
+                    if (!process.WaitForExit(120000))
+                    {
+                        process.Kill();
+                        process.WaitForExit();
+                        throw new TimeoutException("Cấu hình WOL quá thời gian chờ.");
+                    }
+                    string details = File.Exists(outputPath) ? File.ReadAllText(outputPath) : "WOL: Không có kết quả kiểm tra.";
+                    File.AppendAllText(Path.Combine(Path.GetTempPath(), LOG_FILE), details + Environment.NewLine);
+                    if (logMessage != null) logMessage(process.ExitCode == 0
+                        ? "Đã cấu hình WOL trên Windows; cần bật WOL trong BIOS/UEFI."
+                        : "Cảnh báo: WOL chưa cấu hình đầy đủ. Xem bvdkkh_installer.log.");
+                }
+            }
+            catch (Exception ex)
+            {
+                File.AppendAllText(Path.Combine(Path.GetTempPath(), LOG_FILE), "WOL: " + ex.Message + Environment.NewLine);
+                if (logMessage != null) logMessage("Cảnh báo: chưa hoàn tất cấu hình WOL. Xem bvdkkh_installer.log.");
+            }
+            finally
+            {
+                try { File.Delete(scriptPath); File.Delete(outputPath); } catch { }
+            }
         }
 
         private static void RunCli(string exe, string args)
@@ -1911,7 +1927,7 @@ namespace BVDKKH.Remote.AutoInstaller
                         lblBadge.Text = string.Format("🖥 Hệ điều hành: {0} ({1})   •   Trạng thái: Tương thích", info.OsName, info.Arch);
                     }));
 
-                    // Bước 2: Kiểm tra nguồn gói cài đặt (1. Cục bộ -> 2. Máy chủ LAN -> 3. GitHub)
+                    // Bước 2: Kiểm tra nguồn gói cài đặt (1. Máy chủ LAN -> 2. Cục bộ -> 3. GitHub)
                     this.Invoke(new Action(() =>
                     {
                         lblStatus.Text = "Đang kiểm tra gói cài đặt tối ưu cho thiết bị...";
@@ -1919,22 +1935,13 @@ namespace BVDKKH.Remote.AutoInstaller
                         progressBar.Value = 15;
                     }));
 
-                    string localFile = Program.ResolveLocalInstallerFile(info);
-                    string lanFile = null;
-
-                    if (string.IsNullOrEmpty(localFile))
-                    {
-                        if (Program.ConnectLanShare(Program.LanSharePath, Program.LanShareUsername, Program.LanSharePassword))
-                        {
-                            lanFile = Program.ResolveLanInstallerFile(info, Program.LanSharePath);
-                        }
-                    }
-
+                    bool fromLan;
+                    string sourceFile = Program.ResolveOfflineInstallerFile(info, out fromLan);
                     string tempPath = null;
 
-                    if (!string.IsNullOrEmpty(localFile) && File.Exists(localFile))
+                    if (sourceFile != null && !fromLan)
                     {
-                        string fileName = Path.GetFileName(localFile);
+                        string fileName = Path.GetFileName(sourceFile);
                         tempPath = Path.Combine(Path.GetTempPath(), fileName);
                         downloadedFile = tempPath;
 
@@ -1946,11 +1953,11 @@ namespace BVDKKH.Remote.AutoInstaller
                             progressBar.Value = 40;
                         }));
 
-                        File.Copy(localFile, tempPath, true);
+                        File.Copy(sourceFile, tempPath, true);
                     }
-                    else if (!string.IsNullOrEmpty(lanFile) && File.Exists(lanFile))
+                    else if (sourceFile != null)
                     {
-                        string fileName = Path.GetFileName(lanFile);
+                        string fileName = Path.GetFileName(sourceFile);
                         tempPath = Path.Combine(Path.GetTempPath(), fileName);
                         downloadedFile = tempPath;
 
@@ -1962,7 +1969,7 @@ namespace BVDKKH.Remote.AutoInstaller
                             progressBar.Value = 25;
                         }));
 
-                        Program.CopyFileWithProgress(lanFile, tempPath, (copied, total) =>
+                        Program.CopyFileWithProgress(sourceFile, tempPath, (copied, total) =>
                         {
                             try
                             {
