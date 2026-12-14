@@ -50,6 +50,7 @@ import 'package:flutter_hbb/native/win32.dart'
     if (dart.library.html) 'package:flutter_hbb/web/win32.dart';
 import 'package:flutter_hbb/native/common.dart'
     if (dart.library.html) 'package:flutter_hbb/web/common.dart';
+import 'package:flutter_hbb/utils/device_control_access.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:flutter_hbb/utils/wake_on_lan.dart';
 
@@ -2648,12 +2649,9 @@ String deriveHospitalDevicePassword(String hostname) {
   return buffer.toString();
 }
 
-/// Automatically resolves control password for target [id] from:
-/// 1. Address book cache (all addressbooks)
-/// 2. Default shared password
-/// 3. Central Server API (`/api/devices/$cleanId/control-password` or `/admin/devices/$cleanId/control-password`)
-/// 4. Deterministic hospital derivation if hostname is known
-Future<String?> resolveDevicePassword(String id) async {
+/// Resolves password from local address-book cache, shared password, or
+/// deterministic hospital hostname derivation without querying the server.
+Future<String?> resolveLocalDevicePassword(String id) async {
   final cleanId = id.replaceAll(' ', '').trim();
   if (cleanId.isEmpty) return null;
 
@@ -2661,15 +2659,13 @@ Future<String?> resolveDevicePassword(String id) async {
   try {
     for (final ab in gFFI.abModel.addressbooks.values) {
       for (final p in ab.peers) {
-        if (p.id.replaceAll(' ', '') == cleanId) {
-          if (p.password.isNotEmpty) {
-            return p.password;
-          }
+        if (p.id.replaceAll(' ', '') == cleanId && p.password.isNotEmpty) {
+          return p.password;
         }
       }
     }
   } catch (e) {
-    debugPrint('resolveDevicePassword ab error: $e');
+    debugPrint('resolveLocalDevicePassword ab error: $e');
   }
 
   // 2. Default shared password
@@ -2680,44 +2676,7 @@ Future<String?> resolveDevicePassword(String id) async {
     }
   } catch (_) {}
 
-  // 3. Central API Server lookup (if user is logged in)
-  if (gFFI.userModel.isLogin) {
-    try {
-      var server = (await bind.mainGetApiServer()).trim();
-      if (server.isNotEmpty) {
-        if (!server.startsWith('http://') && !server.startsWith('https://')) {
-          server = 'http://$server';
-        }
-        server = server.replaceAll(RegExp(r'/+$'), '');
-        final headers = getHttpHeaders();
-        for (final path in [
-          '/api/devices/$cleanId/control-password',
-          '/admin/devices/$cleanId/control-password',
-        ]) {
-          try {
-            final uri = Uri.parse('$server$path');
-            final resp = await http.get(uri, headers: headers).timeout(const Duration(milliseconds: 1500));
-            if (resp.statusCode == 200) {
-              final json = jsonDecode(resp.body);
-              final data = json['data'] ?? json;
-              if (data is Map && data['password'] != null) {
-                final pwd = data['password'].toString().trim();
-                if (pwd.isNotEmpty) {
-                  return pwd;
-                }
-              }
-            } else if (resp.statusCode == 401 || resp.statusCode == 403) {
-              break;
-            }
-          } catch (_) {}
-        }
-      }
-    } catch (e) {
-      debugPrint('resolveDevicePassword api error: $e');
-    }
-  }
-
-  // 4. Derive from hostname if available in address book or peer cache
+  // 3. Derive from hostname if available in address book or peer cache
   try {
     String? hostname;
     for (final ab in gFFI.abModel.addressbooks.values) {
@@ -2729,6 +2688,14 @@ Future<String?> resolveDevicePassword(String id) async {
       }
       if (hostname != null) break;
     }
+    if ((hostname == null || hostname.isEmpty)) {
+      for (final p in gFFI.groupModel.peers) {
+        if (p.id.replaceAll(' ', '') == cleanId && p.hostname.isNotEmpty) {
+          hostname = p.hostname;
+          break;
+        }
+      }
+    }
     if (hostname != null && hostname.isNotEmpty) {
       final derived = deriveHospitalDevicePassword(hostname);
       if (derived.isNotEmpty) {
@@ -2737,6 +2704,36 @@ Future<String?> resolveDevicePassword(String id) async {
     }
   } catch (_) {}
 
+  return null;
+}
+
+/// Automatically resolves control password for target [id] from:
+/// 1. Address book cache / shared password
+/// 2. Central Server API (`/api/devices/$cleanId/control-password` or `/admin/devices/$cleanId/control-password`)
+/// 3. Deterministic hospital derivation if hostname is known
+Future<String?> resolveDevicePassword(String id) async {
+  final localPwd = await resolveLocalDevicePassword(id);
+  if (localPwd != null && localPwd.isNotEmpty) {
+    return localPwd;
+  }
+  if (gFFI.userModel.isLogin) {
+    try {
+      final server = (await bind.mainGetApiServer()).trim();
+      final res = await requestDeviceControlAccess(
+        id: id,
+        server: server,
+        headers: getHttpHeaders(),
+        get: (uri, {headers}) => http.get(uri, headers: headers),
+      );
+      if (res.status == DeviceControlStatus.allowed &&
+          res.password != null &&
+          res.password!.isNotEmpty) {
+        return res.password;
+      }
+    } catch (e) {
+      debugPrint('resolveDevicePassword api error: $e');
+    }
+  }
   return null;
 }
 
@@ -2756,15 +2753,77 @@ connect(BuildContext context, String id,
     String? connToken,
     bool? isSharedPassword}) async {
   if (id == '') return;
-  if (!gFFI.userModel.isLogin || !gFFI.userModel.isAdmin.value) {
-    showToast('Chỉ tài khoản Quản trị viên (Admin) mới có quyền điều khiển thiết bị khác!');
+  if (!gFFI.userModel.isLogin) {
+    showToast('Vui lòng đăng nhập tài khoản có quyền điều khiển thiết bị!');
     return;
   }
-  if (password == null || password.isEmpty) {
-    final autoPwd = await resolveDevicePassword(id);
-    if (autoPwd != null && autoPwd.isNotEmpty) {
-      password = autoPwd;
+  if (!gFFI.userModel.canControlDevices) {
+    showToast('Tài khoản của bạn chưa được cấp quyền điều khiển thiết bị khác!');
+    return;
+  }
+
+  final cleanTargetId = id.replaceAll(' ', '').trim();
+  if (!gFFI.userModel.isAdmin.value) {
+    final server = (await bind.mainGetApiServer()).trim();
+    final access = await requestDeviceControlAccess(
+      id: cleanTargetId,
+      server: server,
+      headers: getHttpHeaders(),
+      get: (uri, {headers}) => http.get(uri, headers: headers),
+    );
+    if (access.status == DeviceControlStatus.denied) {
+      showToast(access.message ??
+          'Bạn chỉ có quyền điều khiển các thiết bị được phân quyền cho tài khoản này!');
+      return;
+    }
+    if (access.status == DeviceControlStatus.unauthenticated) {
+      showToast(access.message ??
+          'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại!');
+      return;
+    }
+    if (access.status == DeviceControlStatus.networkError) {
+      final isVisiblePeer = gFFI.groupModel.peers
+          .any((p) => p.id.replaceAll(' ', '') == cleanTargetId);
+      if (!isVisiblePeer) {
+        showToast('Không thể xác minh quyền điều khiển thiết bị với máy chủ!');
+        return;
+      }
+    }
+    if (password == null || password.isEmpty) {
+      if (access.password != null && access.password!.isNotEmpty) {
+        password = access.password;
+        isSharedPassword = true;
+      } else if (access.autoFillAllowed) {
+        final localPwd = await resolveLocalDevicePassword(id);
+        if (localPwd != null && localPwd.isNotEmpty) {
+          password = localPwd;
+          isSharedPassword = true;
+        }
+      }
+    }
+  } else if (password == null || password.isEmpty) {
+    final server = (await bind.mainGetApiServer()).trim();
+    final access = await requestDeviceControlAccess(
+      id: cleanTargetId,
+      server: server,
+      headers: getHttpHeaders(),
+      get: (uri, {headers}) => http.get(uri, headers: headers),
+    );
+    if (access.status == DeviceControlStatus.denied) {
+      showToast(access.message ?? 'Bạn không có quyền điều khiển thiết bị này!');
+      return;
+    }
+    if (access.status == DeviceControlStatus.allowed &&
+        access.password != null &&
+        access.password!.isNotEmpty) {
+      password = access.password;
       isSharedPassword = true;
+    } else if (access.autoFillAllowed) {
+      final localPwd = await resolveLocalDevicePassword(id);
+      if (localPwd != null && localPwd.isNotEmpty) {
+        password = localPwd;
+        isSharedPassword = true;
+      }
     }
   }
   if (!isDesktop || desktopType == DesktopType.main) {

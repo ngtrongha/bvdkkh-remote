@@ -137,6 +137,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     if (gFFI.userModel.isAdmin.value) {
       return 'Quản trị viên IT';
     }
+    if (gFFI.userModel.isLogin) {
+      return 'Kỹ thuật viên';
+    }
     return '';
   }
 

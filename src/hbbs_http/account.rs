@@ -93,6 +93,10 @@ pub struct UserPayload {
     #[serde(default)]
     pub is_admin: bool,
     #[serde(default)]
+    pub is_super_admin: bool,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
     pub third_auth_type: Option<String>,
 }
 
@@ -313,7 +317,10 @@ impl OidcSession {
                                     "name": auth_body.user.name,
                                     "display_name": auth_body.user.display_name,
                                     "avatar": auth_body.user.avatar,
-                                    "status": auth_body.user.status
+                                    "status": auth_body.user.status,
+                                    "is_admin": auth_body.user.is_admin,
+                                    "is_super_admin": auth_body.user.is_super_admin,
+                                    "permissions": auth_body.user.permissions
                                 })
                                 .to_string(),
                             );

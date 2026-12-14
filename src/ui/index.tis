@@ -113,8 +113,40 @@ function createNewConnect(id, type) {
         msgbox("custom-error", "Error", "You cannot connect to your own computer");
         return;
     }
-    handler.set_remote_id(id);
-    handler.new_remote(id, type, force_relay);
+    var token = handler.get_local_option("access_token");
+    var user = getLocalUser();
+    if (!token || !user || !user.name) {
+        msgbox("custom-error", "Thông báo", "Vui lòng đăng nhập tài khoản có quyền điều khiển thiết bị!");
+        return;
+    }
+    if (!canControlDevices()) {
+        msgbox("custom-error", "Không có quyền", "Tài khoản của bạn chưa được cấp quyền điều khiển thiết bị khác!");
+        return;
+    }
+    var url = handler.get_api_server();
+    var cleanId = id.replace(/\s/g, "");
+    httpRequest(url + "/api/devices/" + cleanId + "/control-password", #post, {}, function(data) {
+        if (data && (data.error || data.code == 403 || data.code == 401)) {
+            var reason = data.error || data.message || "Bạn chỉ có quyền điều khiển các thiết bị được phân quyền cho tài khoản này!";
+            msgbox("custom-error", "Không có quyền", reason);
+            return;
+        }
+        var pwd = (data && data.data && data.data.password) ? data.data.password : "";
+        handler.set_remote_id(id);
+        handler.new_remote_with_password(id, type, force_relay, pwd);
+    }, function(err, status) {
+        var msg = (err || "") + "";
+        if (!isLocalUserAdmin()) {
+            msgbox("custom-error", "Không có quyền", "Không thể xác minh quyền điều khiển thiết bị này: " + msg);
+            return;
+        }
+        if (msg.indexOf("AccessDenied") >= 0 || msg.indexOf("403") >= 0 || msg.indexOf("PermissionDenied") >= 0) {
+            msgbox("custom-error", "Không có quyền", msg);
+            return;
+        }
+        handler.set_remote_id(id);
+        handler.new_remote(id, type, force_relay);
+    }, getHttpHeaders());
 }
 
 class ShareRdp: Reactor.Component {
@@ -357,18 +389,44 @@ class Enhancements: Reactor.Component {
     }
 }
 
-function getUserName() {
+function getLocalUser() {
     try {
-        return JSON.parse(handler.get_local_option("user_info")).name;
+        return JSON.parse(handler.get_local_option("user_info"));
     } catch(e) {}
-    return '';
+    return null;
+}
+
+function getUserName() {
+    var user = getLocalUser();
+    return (user && user.name) ? user.name : '';
+}
+
+function isLocalUserAdmin() {
+    var user = getLocalUser();
+    var token = handler.get_local_option("access_token");
+    return !!(token && user && user.name && (user.is_admin == true || user.isAdmin == true || user.is_super_admin == true || user.isSuperAdmin == true));
+}
+
+function userHasPermission(perm) {
+    var user = getLocalUser();
+    var token = handler.get_local_option("access_token");
+    if (!token || !user || !user.name) return false;
+    if (isLocalUserAdmin()) return true;
+    var perms = user.permissions;
+    if (!perms || !(perms instanceof Array)) return false;
+    var prefix = perm.split(":")[0] + ":*";
+    for (var p in perms) {
+        if (p == "*" || p == perm || p == prefix) return true;
+    }
+    return false;
+}
+
+function canControlDevices() {
+    return userHasPermission("devices:control");
 }
 
 function requireSettingsAdmin() {
-    try {
-        var user = JSON.parse(handler.get_local_option("user_info"));
-        if (handler.get_local_option("access_token") && user.name && user.is_admin == true) return true;
-    } catch(e) {}
+    if (isLocalUserAdmin()) return true;
     login();
     return false;
 }
@@ -1612,7 +1670,11 @@ checkConnectStatus();
 
 function set_local_user_info(user) {
     var user_info = {name: user.name};
-    user_info.is_admin = user.is_admin == true || user.isAdmin == true;
+    user_info.is_super_admin = user.is_super_admin == true || user.isSuperAdmin == true;
+    user_info.is_admin = user_info.is_super_admin || user.is_admin == true || user.isAdmin == true;
+    if (user.permissions && (user.permissions instanceof Array)) {
+        user_info.permissions = user.permissions;
+    }
     if (user.display_name) {
         user_info.display_name = user.display_name;
     }

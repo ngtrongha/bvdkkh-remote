@@ -192,7 +192,7 @@ class SupportTicketListener {
         if ([401, 403, 406].contains(response.statusCode)) {
           if (support) {
             adminNotificationError.value =
-                'Phiên hoặc quyền admin không còn hợp lệ. Vui lòng đăng nhập lại.';
+                'Phiên hoặc quyền nhận hỗ trợ không còn hợp lệ. Vui lòng đăng nhập lại.';
           }
           return;
         }

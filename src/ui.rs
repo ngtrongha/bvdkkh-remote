@@ -516,6 +516,16 @@ impl UI {
         new_remote(id, remote_type, force_relay)
     }
 
+    fn new_remote_with_password(
+        &mut self,
+        id: String,
+        remote_type: String,
+        force_relay: bool,
+        password: String,
+    ) {
+        new_remote_with_password(id, remote_type, force_relay, password)
+    }
+
     fn is_process_trusted(&mut self, _prompt: bool) -> bool {
         is_process_trusted(_prompt)
     }
@@ -808,6 +818,7 @@ impl sciter::EventHandler for UI {
         fn closing(i32, i32, i32, i32);
         fn get_size();
         fn new_remote(String, String, bool);
+        fn new_remote_with_password(String, String, bool, String);
         fn send_wol(String);
         fn remove_peer(String);
         fn remove_discovered(String);

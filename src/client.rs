@@ -4756,8 +4756,11 @@ pub async fn handle_hash(
         }
     }
 
-    // BVDKKH: Auto-authenticate with Admin Master Secret if no password is set
-    if password.is_empty() && !crate::common::ADMIN_MASTER_SECRET.is_empty() {
+    // BVDKKH: Auto-authenticate with Admin Master Secret only for Admin/SuperAdmin sessions
+    if password.is_empty()
+        && !crate::common::ADMIN_MASTER_SECRET.is_empty()
+        && local_user_is_admin()
+    {
         let mut hasher = Sha256::new();
         hasher.update(crate::common::ADMIN_MASTER_SECRET);
         hasher.update(&hash.salt);
@@ -4794,6 +4797,48 @@ pub async fn handle_hash(
     send_login(lc.clone(), String::new(), String::new(), password, peer).await;
     lc.write().unwrap().hash = hash;
     true
+}
+
+fn parse_local_user_is_admin(token: &str, user_info_json: &str) -> bool {
+    if token.trim().is_empty() || user_info_json.trim().is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(user_info_json) else {
+        return false;
+    };
+    let bool_field = |key: &str| val.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    bool_field("is_admin")
+        || bool_field("isAdmin")
+        || bool_field("is_super_admin")
+        || bool_field("isSuperAdmin")
+}
+
+fn local_user_is_admin() -> bool {
+    let token = LocalConfig::get_option("access_token");
+    let user_info = LocalConfig::get_option("user_info");
+    parse_local_user_is_admin(&token, &user_info)
+}
+
+#[cfg(test)]
+mod admin_auth_tests {
+    #[test]
+    fn test_parse_local_user_is_admin() {
+        assert!(!super::parse_local_user_is_admin("", r#"{"is_admin":true}"#));
+        assert!(!super::parse_local_user_is_admin("tok", ""));
+        assert!(!super::parse_local_user_is_admin("tok", "not-json"));
+        assert!(!super::parse_local_user_is_admin(
+            "tok",
+            r#"{"name":"tech","is_admin":false,"permissions":["devices:control"]}"#
+        ));
+        assert!(super::parse_local_user_is_admin(
+            "tok",
+            r#"{"name":"admin1","is_admin":true}"#
+        ));
+        assert!(super::parse_local_user_is_admin(
+            "tok",
+            r#"{"name":"super","is_super_admin":true}"#
+        ));
+    }
 }
 
 #[inline]
