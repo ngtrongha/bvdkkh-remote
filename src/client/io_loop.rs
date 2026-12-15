@@ -33,6 +33,43 @@ const WS_RELAY_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WAN_WEBRTC_UPGRADE_TIMEOUT: Duration = Duration::from_secs(6);
 const WAN_WEBRTC_COMMIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_WAN_PENDING_ICE: usize = 64;
+const LAN_WEBRTC_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
+const LAN_WEBRTC_FALLBACK_COOLDOWN: Duration = Duration::from_secs(600);
+
+lazy_static::lazy_static! {
+    static ref LAN_WEBRTC_FALLBACK_UNTIL: std::sync::Mutex<HashMap<String, std::time::Instant>> =
+        std::sync::Mutex::new(HashMap::new());
+}
+
+fn is_lan_webrtc_fallback_active_at(
+    map: &mut HashMap<String, std::time::Instant>,
+    peer_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    if let Some(&until) = map.get(peer_id) {
+        if now < until {
+            return true;
+        }
+        map.remove(peer_id);
+    }
+    false
+}
+
+fn is_lan_webrtc_fallback_active(peer_id: &str) -> bool {
+    let mut map = LAN_WEBRTC_FALLBACK_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    is_lan_webrtc_fallback_active_at(&mut map, peer_id, std::time::Instant::now())
+}
+
+fn mark_lan_webrtc_fallback(peer_id: &str) {
+    let now = std::time::Instant::now();
+    let mut map = LAN_WEBRTC_FALLBACK_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, until| *until > now);
+    map.insert(peer_id.to_owned(), now + LAN_WEBRTC_FALLBACK_COOLDOWN);
+}
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -115,6 +152,8 @@ pub struct Remote<T: InvokeUiSession> {
     lan_upgrade: bool,
     lan_offer: Option<OffererGuard>,
     lan_commit_deadline: Option<Instant>,
+    lan_webrtc_upgraded_at: Option<Instant>,
+    awaiting_windows_session: bool,
     wan_upgrade_eligible: bool,
     wan_upgrade: Option<WanUpgradeClient>,
     wan_event_rx: Option<mpsc::UnboundedReceiver<WanClientEvent>>,
@@ -189,6 +228,8 @@ impl<T: InvokeUiSession> Remote<T> {
             lan_upgrade: false,
             lan_offer: None,
             lan_commit_deadline: None,
+            lan_webrtc_upgraded_at: None,
+            awaiting_windows_session: false,
             wan_upgrade_eligible: false,
             wan_upgrade: None,
             wan_event_rx: None,
@@ -246,7 +287,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
-                self.lan_upgrade = conn_type == ConnType::DEFAULT_CONN
+                let lan_upgrade_eligible = conn_type == ConnType::DEFAULT_CONN
                     && is_secured
                     && kcp.is_none()
                     && !peer.is_webrtc()
@@ -258,6 +299,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         config::Config::get_option(keys::OPTION_API_SERVER),
                         config::Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
                     ));
+                let lan_fallback_active =
+                    lan_upgrade_eligible && is_lan_webrtc_fallback_active(&self.handler.get_id());
+                if lan_fallback_active {
+                    log::info!(
+                        "Skipping LAN WebRTC/UDP upgrade for peer {} (temporary TCP/relay fallback active)",
+                        self.handler.get_id()
+                    );
+                }
+                self.lan_upgrade = lan_upgrade_eligible && !lan_fallback_active;
                 self.wan_upgrade_eligible = conn_type == ConnType::DEFAULT_CONN
                     && is_secured
                     && kcp.is_none()
@@ -368,6 +418,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 None => std::future::pending().await,
                             }
                         } => {
+                            mark_lan_webrtc_fallback(&self.handler.get_id());
                             self.handler.on_establish_connection_error("LAN WebRTC confirmation timed out".to_owned());
                             break;
                         }
@@ -408,7 +459,22 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        if self.is_connected
+                                        if self.lan_webrtc_upgraded_at.is_some()
+                                            && !self.first_frame
+                                            && !self.sent_close_reason
+                                            && !self.handler.is_restarting_remote_device()
+                                        {
+                                            mark_lan_webrtc_fallback(&self.handler.get_id());
+                                            log::warn!(
+                                                "LAN WebRTC/UDP closed before first video frame for peer {} ({}); falling back to TCP/relay",
+                                                self.handler.get_id(),
+                                                err
+                                            );
+                                            #[cfg(feature = "flutter")]
+                                            self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                            #[cfg(not(feature = "flutter"))]
+                                            self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                        } else if self.is_connected
                                             && !self.sent_close_reason
                                             && peer.is_websocket()
                                             && !self.handler.is_restarting_remote_device()
@@ -442,6 +508,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                } else if self.lan_webrtc_upgraded_at.is_some()
+                                    && !self.first_frame
+                                    && !self.sent_close_reason
+                                {
+                                    mark_lan_webrtc_fallback(&self.handler.get_id());
+                                    log::warn!(
+                                        "LAN WebRTC/UDP closed before first video frame for peer {}; falling back to TCP/relay",
+                                        self.handler.get_id()
+                                    );
+                                    #[cfg(feature = "flutter")]
+                                    self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
+                                    #[cfg(not(feature = "flutter"))]
+                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 } else if self.is_connected
                                     && !self.sent_close_reason
                                     && peer.is_websocket()
@@ -513,8 +592,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                     .as_ref()
                                     .and_then(|k| k.peer_silent_for())
                                     .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
-                            if peer_gone {
-                                log::info!("Peer stopped answering, reconnecting");
+                            let lan_webrtc_stalled =
+                                self.is_lan_webrtc_first_frame_stalled(peer.is_webrtc(), Instant::now());
+                            if peer_gone || lan_webrtc_stalled {
+                                if self.lan_webrtc_upgraded_at.is_some() && !self.first_frame {
+                                    mark_lan_webrtc_fallback(&self.handler.get_id());
+                                }
+                                if lan_webrtc_stalled && !peer_gone {
+                                    log::warn!(
+                                        "LAN WebRTC/UDP delivered no video frame within {:?} for peer {}; falling back to TCP/relay",
+                                        LAN_WEBRTC_FIRST_FRAME_TIMEOUT,
+                                        self.handler.get_id()
+                                    );
+                                } else {
+                                    log::info!("Peer stopped answering, reconnecting");
+                                }
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
                                 // Sciter knows no `restarting-show` and would show a dialog that
@@ -1013,6 +1105,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
                                 *v.discard_queue.write().unwrap() = true;
+                            }
+                        }
+                        Some(misc::Union::SelectedSid(_)) => {
+                            self.awaiting_windows_session = false;
+                            if self.lan_webrtc_upgraded_at.is_some() && !self.first_frame {
+                                self.lan_webrtc_upgraded_at = Some(Instant::now());
                             }
                         }
                         _ => {}
@@ -1865,6 +1963,16 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
+    fn is_lan_webrtc_first_frame_stalled(&self, is_webrtc: bool, now: Instant) -> bool {
+        is_webrtc
+            && !self.first_frame
+            && self.handler.is_default()
+            && !self.awaiting_windows_session
+            && self
+                .lan_webrtc_upgraded_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= LAN_WEBRTC_FIRST_FRAME_TIMEOUT)
+    }
+
     fn clear_lan_offer(&mut self) {
         self.lan_offer = None;
         self.lan_commit_deadline = None;
@@ -1960,6 +2068,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 candidate.mark_authenticated();
                 *peer = Stream::WebRTC(candidate);
                 self.clear_lan_offer();
+                self.lan_webrtc_upgraded_at = Some(Instant::now());
                 self.handler.update_direct(Some(true));
                 self.handler.set_connection_type(true, true, "WebRTC/UDP");
                 log::info!(
@@ -2188,6 +2297,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
+                        self.lan_webrtc_upgraded_at = None;
+                        self.awaiting_windows_session = false;
                         log::info!("Received first video frame");
                         self.handler.close_success();
                         self.handler.adapt_size();
@@ -2256,6 +2367,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         self.clear_lan_offer();
                         self.lan_upgrade = false;
+                        let awaiting_windows_session = !pi.windows_sessions.sessions.is_empty();
+                        self.awaiting_windows_session = awaiting_windows_session;
+                        if !awaiting_windows_session
+                            && self.lan_webrtc_upgraded_at.is_some()
+                            && !self.first_frame
+                        {
+                            self.lan_webrtc_upgraded_at = Some(Instant::now());
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -3768,6 +3887,64 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+
+    #[test]
+    fn lan_webrtc_fallback_cooldown_expires() {
+        let mut map = HashMap::new();
+        let start = std::time::Instant::now();
+        assert!(!is_lan_webrtc_fallback_active_at(&mut map, "365198213", start));
+
+        map.insert(
+            "365198213".to_owned(),
+            start + LAN_WEBRTC_FALLBACK_COOLDOWN,
+        );
+        assert!(is_lan_webrtc_fallback_active_at(
+            &mut map,
+            "365198213",
+            start + Duration::from_secs(1)
+        ));
+        assert!(!is_lan_webrtc_fallback_active_at(
+            &mut map,
+            "365198213",
+            start + LAN_WEBRTC_FALLBACK_COOLDOWN
+        ));
+        assert!(!map.contains_key("365198213"));
+    }
+
+    #[tokio::test]
+    async fn lan_webrtc_first_frame_stall_detection_respects_state() {
+        let (mut remote, _peer, _far) = remote_and_peer().await;
+        let upgraded_at = Instant::now();
+        remote.lan_webrtc_upgraded_at = Some(upgraded_at);
+
+        assert!(!remote.is_lan_webrtc_first_frame_stalled(
+            true,
+            upgraded_at + LAN_WEBRTC_FIRST_FRAME_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(remote.is_lan_webrtc_first_frame_stalled(
+            true,
+            upgraded_at + LAN_WEBRTC_FIRST_FRAME_TIMEOUT
+        ));
+
+        remote.awaiting_windows_session = true;
+        assert!(!remote.is_lan_webrtc_first_frame_stalled(
+            true,
+            upgraded_at + LAN_WEBRTC_FIRST_FRAME_TIMEOUT
+        ));
+        remote.awaiting_windows_session = false;
+
+        remote.first_frame = true;
+        assert!(!remote.is_lan_webrtc_first_frame_stalled(
+            true,
+            upgraded_at + LAN_WEBRTC_FIRST_FRAME_TIMEOUT
+        ));
+        remote.first_frame = false;
+
+        assert!(!remote.is_lan_webrtc_first_frame_stalled(
+            false,
+            upgraded_at + LAN_WEBRTC_FIRST_FRAME_TIMEOUT
+        ));
     }
 }
 

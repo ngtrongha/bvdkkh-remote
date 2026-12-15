@@ -1,5 +1,5 @@
 param(
-    [string]$TagName = "v1.5.21",
+    [string]$TagName = "v1.5.22",
     [switch]$Force
 )
 
