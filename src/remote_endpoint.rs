@@ -6,7 +6,6 @@ use base::config::keys;
 use hbb_common::config::{self, Config};
 
 pub const INTERNAL_HOST: &str = "172.16.3.28";
-const LEGACY_INTERNAL_HOST: &str = "connect.bvkhanhhoa.cloud";
 const PUBLIC_HOST: &str = "danhba.bvkhanhhoa.cloud";
 
 pub fn is_internal_host(host: &str) -> bool {
@@ -14,7 +13,7 @@ pub fn is_internal_host(host: &str) -> bool {
         Some((host, "21116" | "21117" | "21118" | "21119")) => host,
         _ => host,
     };
-    matches!(host, INTERNAL_HOST | LEGACY_INTERNAL_HOST)
+    host == INTERNAL_HOST
 }
 
 pub fn is_public_hospital_ws(host: &str) -> bool {
@@ -30,7 +29,7 @@ fn hospital_host(host: &str) -> bool {
         Some((host, "21116" | "21117" | "21118" | "21119")) => host,
         _ => host,
     };
-    matches!(host, INTERNAL_HOST | LEGACY_INTERNAL_HOST | PUBLIC_HOST)
+    matches!(host, INTERNAL_HOST | PUBLIC_HOST)
 }
 
 fn managed(server: &str, relay: &str, api: &str) -> bool {
@@ -142,29 +141,9 @@ mod tests {
     }
 
     #[test]
-    fn web_lan_hostname_uses_managed_native_routes() {
-        assert!(managed(
-            INTERNAL_HOST,
-            "connect.bvkhanhhoa.cloud:21117",
-            crate::api_endpoint::INTERNAL,
-        ));
-        assert!(managed(
-            LEGACY_INTERNAL_HOST,
-            "connect.bvkhanhhoa.cloud:21117",
-            "http://connect.bvkhanhhoa.cloud:21114",
-        ));
-        assert_eq!(
-            relay_for_route(LEGACY_INTERNAL_HOST.to_owned(), INTERNAL_HOST),
-            INTERNAL_HOST,
-        );
-        assert_eq!(
-            relay_for_route(INTERNAL_HOST.to_owned(), PUBLIC_HOST),
-            PUBLIC_HOST,
-        );
-        assert!(!hospital_host("connect.bvkhanhhoa.cloud:21120"));
-        assert!(!hospital_host("connect.bvkhanhhoa.cloud.example"));
+    fn internal_and_public_hospital_hosts_enforce_port_bounds() {
         assert!(!hospital_host("172.16.3.28:21120"));
-        assert!(is_internal_host("connect.bvkhanhhoa.cloud:21116"));
+        assert!(!hospital_host("danhba.bvkhanhhoa.cloud.example"));
         assert!(is_internal_host("172.16.3.28:21116"));
         assert!(!is_internal_host("danhba.bvkhanhhoa.cloud:21116"));
         assert!(!is_internal_host("custom.example:21116"));
@@ -183,7 +162,6 @@ mod tests {
         assert!(hospital_host(PUBLIC_HOST) && !is_internal_host(PUBLIC_HOST));
         assert!(hospital_host("danhba.bvkhanhhoa.cloud:21116") && !is_internal_host("danhba.bvkhanhhoa.cloud:21116"));
         assert!(is_internal_host(INTERNAL_HOST));
-        assert!(is_internal_host(LEGACY_INTERNAL_HOST));
         assert!(!hospital_host("custom.example:21116"));
     }
 }
