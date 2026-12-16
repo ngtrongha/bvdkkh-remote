@@ -202,6 +202,8 @@ static REJECTED_REMOTE_ICE_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(ICE_LOG_INTERVAL);
 static FULL_ICE_QUEUE_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(ICE_LOG_INTERVAL);
+static REJECTED_DIRECT_CONN_LOG: hbb_common::log_throttle::LogThrottle =
+    hbb_common::log_throttle::LogThrottle::new(crate::lan_direct::DIRECT_REJECT_LOG_INTERVAL);
 
 struct IceRoute {
     tx: mpsc::Sender<String>,
@@ -1448,11 +1450,25 @@ fn get_direct_port() -> i32 {
 async fn direct_server(server: ServerPtr) {
     let mut listener = None;
     let mut port = 0;
-    loop {
-        let disabled = !option2bool(
+    let mut gate = crate::lan_direct::DirectServerGate::new();
+    let evaluate_enabled = |gate: &mut crate::lan_direct::DirectServerGate| {
+        let option_enabled = option2bool(
             OPTION_DIRECT_SERVER,
             &Config::get_option(OPTION_DIRECT_SERVER),
-        ) || option2bool("stop-service", &Config::get_option("stop-service"));
+        );
+        let service_stopped = option2bool("stop-service", &Config::get_option("stop-service"));
+        let server_online = crate::lan_direct::is_rendezvous_server_online();
+        let on_allowed_lan = crate::lan_direct::has_allowed_lan_interface();
+        gate.should_listen(
+            Instant::now(),
+            option_enabled,
+            service_stopped,
+            server_online,
+            on_allowed_lan,
+        )
+    };
+    loop {
+        let disabled = !evaluate_enabled(&mut gate);
         if !disabled && listener.is_none() {
             port = get_direct_port();
             match hbb_common::tcp::listen_any(port as _).await {
@@ -1471,7 +1487,7 @@ async fn direct_server(server: ServerPtr) {
                         err
                     );
                     loop {
-                        if port != get_direct_port() {
+                        if port != get_direct_port() || !evaluate_enabled(&mut gate) {
                             break;
                         }
                         sleep(1.).await;
@@ -1486,18 +1502,39 @@ async fn direct_server(server: ServerPtr) {
                 continue;
             }
             if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+                let peer_addr = hbb_common::try_into_v4(addr);
+                let local_addr = hbb_common::try_into_v4(
+                    stream
+                        .local_addr()
+                        .unwrap_or(Config::get_any_listen_addr(true)),
+                );
+                let server_online = crate::lan_direct::is_rendezvous_server_online();
+                if !crate::lan_direct::is_allowed_direct_connection(
+                    peer_addr.ip(),
+                    local_addr.ip(),
+                    server_online,
+                ) {
+                    drop(stream);
+                    if let Some(n) = REJECTED_DIRECT_CONN_LOG.due() {
+                        log::warn!(
+                            "Rejected {} direct access connection(s), last peer={} local={} server_online={}",
+                            n,
+                            peer_addr,
+                            local_addr,
+                            server_online
+                        );
+                    }
+                    continue;
+                }
                 stream.set_nodelay(true).ok();
-                log::info!("direct access from {}", addr);
-                let local_addr = stream
-                    .local_addr()
-                    .unwrap_or(Config::get_any_listen_addr(true));
+                log::info!("direct access from {}", peer_addr);
                 let server = server.clone();
                 tokio::spawn(async move {
                     allow_err!(
                         crate::server::create_tcp_connection(
                             server,
                             hbb_common::Stream::from(stream, local_addr),
-                            addr,
+                            peer_addr,
                             false,
                             ConnectionMeta::default(), // Direct connections don't have server-side user context.
                         )
