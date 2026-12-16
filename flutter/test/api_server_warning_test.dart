@@ -14,7 +14,6 @@ void main() {
       'http://127.0.0.1:21114': false,
       'http://[::1]:21114': false,
       'http://172.16.3.28:21114': false,
-      'http://connect.bvkhanhhoa.cloud:21114': false,
     };
     for (final entry in cases.entries) {
       expect(shouldWarnApiServer(entry.key), entry.value, reason: entry.key);

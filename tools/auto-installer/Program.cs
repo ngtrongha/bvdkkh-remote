@@ -28,6 +28,8 @@ namespace BVDKKH.Remote.AutoInstaller
     {
         private const string LAN_HOST = "172.16.3.28";
         private const string LAN_API = "http://" + LAN_HOST + ":21114";
+        public const string ALLOWED_DIRECT_LAN_FIREWALL_SUBNET = "10.0.0.0/255.255.0.0";
+        public const string BLOCKED_DIRECT_NON_LAN_RANGES = "0.0.0.0-9.255.255.255,10.1.0.0-255.255.255.255";
 
         // 1. Cấu hình máy chủ chia sẻ nội bộ mạng LAN bệnh viện
         public const string DEFAULT_LAN_SHARE = @"\\172.16.2.9\chuongtrinhtest\_Rustdesk";
@@ -1091,8 +1093,8 @@ namespace BVDKKH.Remote.AutoInstaller
                 dynamic policy = Activator.CreateInstance(policyType);
                 if (policy == null || policy.Rules == null) return;
 
-                Action<string, string, string, int, string, string, int, bool> addComRule = 
-                    (name, appPath, svcName, protocol, localPorts, remotePorts, direction, edge) =>
+                Action<string, string, string, int, string, string, int, int, string, bool> addComRule =
+                    (name, appPath, svcName, protocol, localPorts, remotePorts, direction, action, remoteAddresses, edge) =>
                 {
                     try
                     {
@@ -1105,8 +1107,9 @@ namespace BVDKKH.Remote.AutoInstaller
                         if (protocol > 0) rule.Protocol = protocol;
                         if (!string.IsNullOrEmpty(localPorts)) rule.LocalPorts = localPorts;
                         if (!string.IsNullOrEmpty(remotePorts)) rule.RemotePorts = remotePorts;
+                        if (!string.IsNullOrEmpty(remoteAddresses)) rule.RemoteAddresses = remoteAddresses;
                         rule.Direction = direction; // 1 = IN, 2 = OUT
-                        rule.Action = 1; // NET_FW_ACTION_ALLOW
+                        rule.Action = action; // 1 = NET_FW_ACTION_ALLOW, 0 = NET_FW_ACTION_BLOCK
                         rule.Enabled = true;
                         rule.Profiles = 7; // NET_FW_PROFILE2_ALL (Domain=1, Private=2, Public=4)
                         if (edge && direction == 1)
@@ -1125,25 +1128,30 @@ namespace BVDKKH.Remote.AutoInstaller
                     string p = Path.Combine(targetDir, exe);
                     if (File.Exists(p))
                     {
-                        addComRule("BVDKKH-Remote (" + exe + " In)", p, null, 256, null, null, 1, false);
-                        addComRule("BVDKKH-Remote (" + exe + " Out)", p, null, 256, null, null, 2, false);
+                        addComRule("BVDKKH-Remote (" + exe + " In)", p, null, 256, null, null, 1, 1, null, false);
+                        addComRule("BVDKKH-Remote (" + exe + " Out)", p, null, 256, null, null, 2, 1, null, false);
+                        addComRule("BVDKKH-Remote (Direct IP " + exe + " Non-LAN Block)", p, null, 6, "21118", null, 1, 0, BLOCKED_DIRECT_NON_LAN_RANGES, false);
                     }
                 }
 
                 // 2. Mở tường lửa theo Windows Service Name
-                addComRule("BVDKKH-Remote (Service In)", null, "BVDKKH-Remote", 256, null, null, 1, false);
-                addComRule("BVDKKH-Remote (Service Out)", null, "BVDKKH-Remote", 256, null, null, 2, false);
+                addComRule("BVDKKH-Remote (Service In)", null, "BVDKKH-Remote", 256, null, null, 1, 1, null, false);
+                addComRule("BVDKKH-Remote (Service Out)", null, "BVDKKH-Remote", 256, null, null, 2, 1, null, false);
+                addComRule("BVDKKH-Remote (Direct IP Service Non-LAN Block)", null, "BVDKKH-Remote", 6, "21118", null, 1, 0, BLOCKED_DIRECT_NON_LAN_RANGES, false);
 
-                // 3. Mở cổng TCP 21115-21119 (NAT test 21115, Rendezvous 21116, Relay 21117, Web 21118-21119)
-                addComRule("BVDKKH-Remote (TCP In)", null, null, 6, "21115-21119", null, 1, false);
-                addComRule("BVDKKH-Remote (TCP Out)", null, null, 6, null, "21115-21119", 2, false);
+                // 3. Mở cổng TCP 21115-21117, 21119 (NAT test 21115, Rendezvous 21116, Relay 21117, Web 21119) và chỉ mở TCP 21118 cho dải LAN 10.0.0.0/16
+                addComRule("BVDKKH-Remote (TCP In)", null, null, 6, "21115-21117,21119", null, 1, 1, null, false);
+                addComRule("BVDKKH-Remote (Direct IP LAN 10 In)", null, null, 6, "21118", null, 1, 1, ALLOWED_DIRECT_LAN_FIREWALL_SUBNET, false);
+                addComRule("BVDKKH-Remote (TCP Out)", null, null, 6, null, "21115-21119", 2, 1, null, false);
 
-                // 4. Mở cổng UDP 21116 với Edge Traversal (Heartbeat / Keepalive / Đăng ký Online & P2P)
-                addComRule("BVDKKH-Remote (UDP In)", null, null, 17, "21116", null, 1, true);
-                addComRule("BVDKKH-Remote (UDP Out)", null, null, 17, null, "21116", 2, false);
+                // 4. Mở cổng UDP 21116 với Edge Traversal và UDP 21119 (LAN Discovery) giới hạn dải 10.0.0.0/16
+                addComRule("BVDKKH-Remote (UDP In)", null, null, 17, "21116", null, 1, 1, null, true);
+                addComRule("BVDKKH-Remote (UDP Out)", null, null, 17, null, "21116", 2, 1, null, false);
+                addComRule("BVDKKH-Remote (LAN Discovery UDP In)", null, null, 17, "21119", null, 1, 1, ALLOWED_DIRECT_LAN_FIREWALL_SUBNET, false);
+                addComRule("BVDKKH-Remote (LAN Discovery UDP Out)", null, null, 17, null, "21119", 2, 1, ALLOWED_DIRECT_LAN_FIREWALL_SUBNET, false);
 
                 // 5. Mở Wake-on-LAN: UDP port 7, 9
-                addComRule("BVDKKH-Remote (WOL In)", null, null, 17, "7,9", null, 1, false);
+                addComRule("BVDKKH-Remote (WOL In)", null, null, 17, "7,9", null, 1, 1, null, false);
             }
             catch { }
         }
@@ -1511,22 +1519,28 @@ namespace BVDKKH.Remote.AutoInstaller
             catch { }
         }
 
+        public static string BuildServerConfigContent()
+        {
+            return
+                "rendezvous_server = '" + LAN_HOST + ":21116'\r\n" +
+                "nat_type = 1\r\n" +
+                "serial = 0\r\n\r\n" +
+                "[options]\r\n" +
+                "custom-rendezvous-server = '" + LAN_HOST + "'\r\n" +
+                "relay-server = '" + LAN_HOST + "'\r\n" +
+                "key = ''\r\n" +
+                "api-server = '" + LAN_API + "'\r\n" +
+                "allow-auto-update = 'Y'\r\n" +
+                "direct-server = 'Y'\r\n" +
+                "verification-method = 'use-permanent-password'\r\n" +
+                "approve-mode = 'password'\r\n";
+        }
+
         public static void WriteServerConfig()
         {
             try
             {
-                string configContent =
-                    "rendezvous_server = '" + LAN_HOST + ":21116'\r\n" +
-                    "nat_type = 1\r\n" +
-                    "serial = 0\r\n\r\n" +
-                    "[options]\r\n" +
-                    "custom-rendezvous-server = '" + LAN_HOST + "'\r\n" +
-                    "relay-server = '" + LAN_HOST + "'\r\n" +
-                    "key = ''\r\n" +
-                    "api-server = '" + LAN_API + "'\r\n" +
-                    "allow-auto-update = 'Y'\r\n" +
-                    "verification-method = 'use-permanent-password'\r\n" +
-                    "approve-mode = 'password'\r\n";
+                string configContent = BuildServerConfigContent();
 
                 var configDirs = new System.Collections.Generic.List<string>();
 
@@ -1633,6 +1647,7 @@ namespace BVDKKH.Remote.AutoInstaller
                     RunCli(installedExe, "--option relay-server " + LAN_HOST);
                     RunCli(installedExe, "--option key \"\"");
                     RunCli(installedExe, "--option api-server " + LAN_API);
+                    RunCli(installedExe, "--option direct-server Y");
                     WriteServerConfig();
                 }
 

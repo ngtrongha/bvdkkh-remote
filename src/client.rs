@@ -493,6 +493,20 @@ impl Client {
             }
         };
 
+        if other_server.is_empty()
+            && servers.is_empty()
+            && crate::lan_direct::is_server_likely_offline()
+            && crate::lan_direct::has_allowed_lan_interface()
+            && !crate::lan_direct::probe_rendezvous_fast(&rendezvous_server).await
+        {
+            let (stream, _) = crate::lan_direct::connect_peer_fallback(peer).await?;
+            return Ok((
+                (stream, true, None, None, "TCP"),
+                (0, "".to_owned()),
+                false,
+            ));
+        }
+
         // On the hospital's internal OSS hbbs (1.1.16), rendezvous KeyExchange, UDP TestNatRequest
         // and public IPv6 STUN are unavailable; LAN sessions authenticate with the hospital key
         // over TCP/direct punch first and then upgrade to direct LAN WebRTC/UDP inside io_loop.
@@ -571,45 +585,69 @@ impl Client {
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        if interface.is_force_relay()
+        let res = if interface.is_force_relay()
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
-            return fut.await;
-        }
-        let preferred_fut = fut.boxed();
-        // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
-        // TCP punching closes the rendezvous socket before binding a new connection to the same
-        // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
-        // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
-        )
-        .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
+            fut.await
+        } else {
+            let preferred_fut = fut.boxed();
+            // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
+            // TCP punching closes the rendezvous socket before binding a new connection to the same
+            // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
+            // The preferred request retains its own socket for WebRTC signaling.
+            let fallback_fut = Self::_start_inner(
+                peer.to_owned(),
+                key.to_owned(),
+                token.to_owned(),
+                conn_type,
+                interface,
+                (None, None),
+                None,
+                None,
+                None,
+                rendezvous_server,
+                servers,
+                contained,
             )
-            .await;
-        }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
+            .boxed();
+            if has_webrtc_offerer {
+                race_transports_prefer_webrtc(
+                    preferred_fut,
+                    vec![fallback_fut],
+                    Self::relay_fallback_delay_ms(),
+                    |result| result.0 .1,
+                )
+                .await
+            } else {
+                let connect_futures = vec![preferred_fut, fallback_fut];
+                match select_ok(connect_futures).await {
+                    Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err)
+                if other_server.is_empty()
+                    && crate::lan_direct::should_fallback_on_error(&err.to_string())
+                    && crate::lan_direct::has_allowed_lan_interface() =>
+            {
+                match crate::lan_direct::connect_peer_fallback(peer).await {
+                    Ok((stream, _)) => Ok((
+                        (stream, true, None, None, "TCP"),
+                        (0, "".to_owned()),
+                        false,
+                    )),
+                    Err(fallback_err) => {
+                        log::warn!("LAN direct fallback for {} failed: {}", peer, fallback_err);
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -1041,6 +1079,7 @@ impl Client {
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
+                            crate::lan_direct::remember_peer_lan_ip(&peer, peer_addr.ip());
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();

@@ -22,7 +22,7 @@ void main() {
             }));
     final results = await Future.wait([
       selector.resolve(Uri.parse('$publicApiOrigin/api/currentUser?q=1')),
-      selector.resolve(Uri.parse('http://connect.bvkhanhhoa.cloud:21114/api/heartbeat')),
+      selector.resolve(Uri.parse('$internalApiOrigin/api/heartbeat')),
     ]);
     expect(results.every((url) => url.origin == internalApiOrigin), isTrue);
     expect(results.first.path, '/api/currentUser');
