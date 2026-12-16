@@ -180,6 +180,7 @@ pub fn global_init() -> bool {
         default_settings.insert("relay-server".to_string(), default_server.to_string());
         default_settings.insert("key".to_string(), pub_key.to_string());
         default_settings.insert("api-server".to_string(), api_server.to_string());
+        default_settings.insert("direct-server".to_string(), "Y".to_string());
 
         let mut overwrite_settings = config::OVERWRITE_SETTINGS.write().unwrap();
         overwrite_settings.insert("custom-rendezvous-server".to_string(), default_server.to_string());

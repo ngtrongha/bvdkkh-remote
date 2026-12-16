@@ -5,11 +5,9 @@
 import 'package:http/http.dart' as http;
 
 const internalApiOrigin = 'http://172.16.3.28:21114';
-const _legacyInternalApiOrigin = 'http://connect.bvkhanhhoa.cloud:21114';
 const publicApiOrigin = 'https://danhba.bvkhanhhoa.cloud';
 
-bool isInternalApiOrigin(String? origin) =>
-    origin == internalApiOrigin || origin == _legacyInternalApiOrigin;
+bool isInternalApiOrigin(String? origin) => origin == internalApiOrigin;
 
 bool isHospitalApi(Uri uri) =>
     uri.hasAuthority &&

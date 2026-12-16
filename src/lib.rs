@@ -86,4 +86,5 @@ pub mod virtual_display_manager;
 mod kcp_stream;
 
 pub mod deployment_agent;
+pub mod lan_direct;
 pub mod wol_relay;
